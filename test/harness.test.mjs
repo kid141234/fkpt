@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { HarnessStore, jaccardSimilarity } from "../server/harness.mjs";
+import { HarnessStore, jaccardSimilarity, readHarnessFile } from "../server/harness.mjs";
 import { SupervisorService } from "../server/supervisor-service.mjs";
 
 class MockCodexClient extends EventEmitter {
@@ -142,6 +142,59 @@ describe("Learning Failure Harness (HarnessStore)", () => {
       // Delete
       const del = store.deleteLesson({ lessonId: promoted.lesson.id });
       assert.equal(del.deleted, true);
+
+      // Harness 2.0: contextual routing, forbidDiffRegex, blockedCount ROI, and AGENTS.md sync
+      fs.writeFileSync(path.join(projectDir, "package.json"), '{"name":"demo"}\n', "utf8");
+      const cssRule = store.recordLesson({
+        scope: "project",
+        cwd: projectDir,
+        category: "style",
+        rule: "Never use inline console.log or legacyApi in frontend UI components",
+        trigger: "Editing React/CSS UI files",
+        severity: "medium",
+        tags: ["ui", "frontend", "javascript"],
+        guard: { forbidDiffRegex: "\\blegacyApi\\b", forbidPaths: ["ui/legacy"] },
+      });
+      store.recordLesson({
+        scope: "project",
+        cwd: projectDir,
+        category: "architecture",
+        rule: "Always run alembic migrations in dry-run mode first",
+        trigger: "Database schema migrations",
+        severity: "medium",
+        tags: ["database", "alembic", "python"],
+      });
+
+      const routed = store.compileForSession(projectDir, {
+        maxRules: 1,
+        allowedPaths: ["ui/src"],
+        prompt: "Fix frontend button styling",
+      });
+      assert.equal(routed.selectedLessons[0].id, cssRule.lesson.id);
+      assert.equal(routed.runtimeGuards.forbidDiffGuards.length, 1);
+      assert.equal(routed.runtimeGuards.forbidDiffGuards[0].pattern, "\\blegacyApi\\b");
+
+      // Record guard hit & verify ROI
+      const hit = store.recordGuardHit({ lessonId: cssRule.lesson.id, cwd: projectDir });
+      assert.equal(hit.updated, true);
+      assert.equal(hit.blockedCount, 1);
+      const roi = store.getRoiSummary({ cwd: projectDir });
+      assert.equal(roi.totalBlocked, 1);
+
+      // Sync to AGENTS.md idempotently preserving user content
+      const agentsPath = path.join(projectDir, "AGENTS.md");
+      fs.writeFileSync(agentsPath, "# Custom Repo Guide\nKeep this section.\n", "utf8");
+      const sync1 = store.syncToAgentsMd({ cwd: projectDir });
+      assert.ok(sync1.syncedCount >= 2);
+      const content1 = fs.readFileSync(agentsPath, "utf8");
+      assert.match(content1, /Keep this section\./);
+      assert.match(content1, /<!-- codex-supervisor:start -->/);
+      assert.match(content1, /legacyApi/);
+
+      // Re-syncing replaces the managed block in place (no duplicate markers!)
+      store.syncToAgentsMd({ cwd: projectDir });
+      const content2 = fs.readFileSync(agentsPath, "utf8");
+      assert.equal((content2.match(/<!-- codex-supervisor:start -->/g) || []).length, 1);
     } finally {
       tmp.cleanup();
     }
@@ -266,6 +319,37 @@ describe("SupervisorService + Harness + Quiet Stall & Context Pressure Integrati
       assert.equal(dStall.wakeReason, "anomaly");
       assert.equal(dStall.anomalies[0].anomalyType, "stall_detected");
 
+      // 5. P1-9: Runtime guards compile from ALL enabled lessons even when maxRules=1 trims prompt text,
+      //    and unsafe catastrophic-backtracking ReDoS regexes are rejected at record time!
+      await svc.recordHarnessLesson({
+        scope: "project",
+        cwd: repoDir,
+        category: "command",
+        rule: "Never run bare docker compose down -v",
+        severity: "low",
+        guard: { blockCommandRegex: "docker\\s+compose\\s+down\\s+-v" },
+      });
+      const compiledTight = svc.harness.compileForSession(repoDir, {
+        maxRules: 1,
+        maxChars: 200,
+      });
+      assert.equal(compiledTight.selectedLessons.length, 1);
+      assert.ok(
+        compiledTight.runtimeGuards.commandGuards.length >= 2,
+        "All enabled runtime guards must remain active regardless of prompt maxRules budget",
+      );
+      await assert.rejects(
+        () =>
+          svc.recordHarnessLesson({
+            scope: "project",
+            cwd: repoDir,
+            category: "command",
+            rule: "Bad nested quantifier",
+            guard: { blockCommandRegex: "(a+)+$" },
+          }),
+        /Unsafe regex guard pattern/i,
+      );
+
       // 5. Turn completes -> learningSummary prompts extracting candidates
       client.emit("notification", {
         method: "turn/completed",
@@ -342,4 +426,14 @@ describe("SupervisorService + Harness + Quiet Stall & Context Pressure Integrati
       tmp.cleanup();
     }
   });
+});
+
+it("normalizes stored counters and surfaces corrupt stores", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-count-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "store");
+  fs.writeFileSync(file, JSON.stringify({ lessons: ["<img>", -1, "4.8", "Infinity"].map(blockedCount => ({ blockedCount })) }));
+  assert.deepEqual(readHarnessFile(file).lessons.map(l => l.blockedCount), [0, 0, 4, 0]);
+  fs.writeFileSync(file, "{");
+  assert.throws(() => readHarnessFile(file), SyntaxError);
 });

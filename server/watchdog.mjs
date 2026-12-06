@@ -1,4 +1,8 @@
+import { capturePathFingerprint } from "./git-snapshot.mjs";
+import { splitUnifiedDiffByFile, diffLines } from "../ui/src/formatters.mjs";
+export { unquoteGitPath } from "../ui/src/formatters.mjs";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 
 const SENSITIVE_FILE_PATTERNS = [
@@ -31,31 +35,52 @@ export function isSensitivePath(filePath) {
   return SENSITIVE_FILE_PATTERNS.some((re) => re.test(normalized));
 }
 
+export function resolveSafeRealPath(targetPath) {
+  if (!targetPath) return null;
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let cursor = resolved;
+  while (true) {
+    if (fs.lstatSync(cursor, { throwIfNoEntry: false })) {
+      return path.join(fs.realpathSync(cursor), ...tail.reverse());
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolved;
+    }
+    tail.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
 export function normalizePathAgainstCwd(targetPath, cwd) {
   if (!targetPath) return null;
-  const resolved = path.isAbsolute(targetPath)
+  const raw = path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
     : path.resolve(cwd || process.cwd(), targetPath);
-  return resolved;
+  return resolveSafeRealPath(raw);
 }
 
 export function isPathInsideRoot(targetPath, rootDir) {
   if (!targetPath || !rootDir) return false;
-  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  const realRoot = resolveSafeRealPath(rootDir);
+  const realTarget = resolveSafeRealPath(targetPath);
+  const rel = path.relative(realRoot, realTarget);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 export function isPathAllowed(targetPath, threadCwd, allowedPaths = []) {
   if (!targetPath) return false;
   const resolved = normalizePathAgainstCwd(targetPath, threadCwd);
-  if (threadCwd && !isPathInsideRoot(resolved, threadCwd)) {
+  const realCwd = threadCwd ? resolveSafeRealPath(threadCwd) : null;
+  if (realCwd && !isPathInsideRoot(resolved, realCwd)) {
     return false;
   }
   if (!allowedPaths || allowedPaths.length === 0) {
     return true;
   }
-  const relFromCwd = threadCwd
-    ? path.relative(path.resolve(threadCwd), resolved).replaceAll("\\", "/")
+  const relFromCwd = realCwd
+    ? path.relative(realCwd, resolved).replaceAll("\\", "/")
     : resolved.replaceAll("\\", "/");
 
   return allowedPaths.some((entry) => {
@@ -73,8 +98,9 @@ export function isPathAllowed(targetPath, threadCwd, allowedPaths = []) {
 export function matchForbidPathPattern(targetPath, threadCwd, pattern) {
   if (!targetPath || !pattern) return false;
   const resolved = normalizePathAgainstCwd(targetPath, threadCwd);
-  const relFromCwd = threadCwd
-    ? path.relative(path.resolve(threadCwd), resolved).replaceAll("\\", "/")
+  const realCwd = threadCwd ? resolveSafeRealPath(threadCwd) : null;
+  const relFromCwd = realCwd
+    ? path.relative(realCwd, resolved).replaceAll("\\", "/")
     : resolved.replaceAll("\\", "/");
   const clean = String(pattern).replace(/^\.\//, "").replace(/\/+$/, "");
   if (!clean) return false;
@@ -100,6 +126,11 @@ export function classifyCommandRisk({
     : String(command || "").trim();
   const reasons = [];
 
+  // P1-8 fail-closed: empty or unknown command must NEVER be auto-approved
+  if (!cmdStr) {
+    reasons.push("empty_or_unknown_command");
+  }
+
   if (networkApprovalContext) {
     reasons.push(
       `network_access:${networkApprovalContext.host || "external"}`,
@@ -112,27 +143,20 @@ export function classifyCommandRisk({
     reasons.push(`cwd_outside_workspace:${cwd}`);
   }
 
+  const boundedCmd = cmdStr.slice(0, 4000);
   for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
-    if (rule.re.test(cmdStr)) {
+    if (rule.re.test(boundedCmd)) {
       reasons.push(rule.reason);
     }
   }
   for (const pat of extraDangerousPatterns) {
-    try {
-      if (new RegExp(pat, "i").test(cmdStr)) {
-        reasons.push(`custom_pattern:${pat}`);
-      }
-    } catch {
-      // Ignore invalid user regex
+    if (new RegExp(pat, "i").test(boundedCmd)) {
+      reasons.push(`custom_pattern:${pat}`);
     }
   }
   for (const g of harnessCommandGuards) {
-    try {
-      if (g?.pattern && new RegExp(g.pattern, "i").test(cmdStr)) {
-        reasons.push(`harness_guard:${g.lessonId}:${g.rule}`);
-      }
-    } catch {
-      // Ignore invalid harness regex
+    if (g?.pattern && new RegExp(g.pattern, "i").test(boundedCmd)) {
+      reasons.push(`harness_guard:${g.lessonId}:${g.rule}`);
     }
   }
 
@@ -188,64 +212,70 @@ export function classifyFileChangeRisk({
 }
 
 export function parseUnifiedDiffStats(diffText) {
-  if (!diffText) {
-    return { files: [], addedLines: 0, removedLines: 0, totalChangedLines: 0 };
-  }
-  const files = new Set();
-  let addedLines = 0;
-  let removedLines = 0;
-
-  for (const line of diffText.split("\n")) {
-    if (line.startsWith("+++ b/")) {
-      files.add(line.slice(6).trim());
-    } else if (line.startsWith("diff --git ")) {
-      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      if (match) files.add(match[2]);
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      addedLines += 1;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      removedLines += 1;
-    }
-  }
-
-  return {
-    files: [...files],
-    addedLines,
-    removedLines,
-    totalChangedLines: addedLines + removedLines,
-  };
+  const sections = splitUnifiedDiffByFile(diffText);
+  const addedLines = sections.reduce((n, section) => n + section.added, 0);
+  const removedLines = sections.reduce((n, section) => n + section.removed, 0);
+  return { files: [...new Set(sections.flatMap(s => s.paths))], addedLines, removedLines, totalChangedLines: addedLines + removedLines };
 }
 
 const READ_ONLY_CHECK_CMD_RE =
   /^\s*(ls|pwd|cat|head|tail|wc|stat|file|tree|find|rg|grep|ag|fd|git\s+(status|diff|log|show|branch|rev-parse))\b/;
 
+export function isPlanReadOnlyCommand(command) {
+  const cmd = stripShellWrapper(command);
+  if (/[\r\n]/.test(String(command)) || !/^[\w\s./:*?=@,+-]+$/u.test(cmd)) return false;
+  const [tool, ...args] = cmd.split(/\s+/);
+  if (tool === "git" && !["status", "diff", "log", "show", "rev-parse", "branch"].includes(args.shift())) return false;
+  if (!["ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "git"].includes(tool)) return false;
+  if (/^git branch(?:\s|$)/.test(cmd)) return /^git branch(?: --(?:show-current|list))?$/.test(cmd);
+  return args.every(arg => !arg.startsWith("-") ||
+    /^(?:--|-[alnhsribu0-9]+|--(?:short|stat|oneline|name-only|show-toplevel|show-current|files|line-number|no-color))$/.test(arg));
+}
+
+const TEST_FILE_PATH_RE =
+  /(^|\/)(__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rs|ts|js)$/i;
+
+export function isTestFilePath(filePath) {
+  if (!filePath) return false;
+  return TEST_FILE_PATH_RE.test(String(filePath).replaceAll("\\", "/"));
+}
+
+export function computeDiffHash(diffText) {
+  if (!diffText) return "";
+  return crypto.createHash("sha256").update(String(diffText)).digest("hex").slice(0, 16);
+}
+
 /**
  * Zero-token real-time smell detector on added lines of a unified diff.
  * Catches defensive bloat (swallowed exceptions, excessive try/catch fallback sprawl),
- * lint/type suppressions, and test skipping so the supervisor can interrupt & redo early.
+ * lint/type suppressions, test skipping, and custom Harness forbidDiffRegex guards
+ * so the supervisor can interrupt & redo early.
+ *
+ * Test files (*.test.*, *.spec.*, test/, __tests__/) are exempted from empty-catch and
+ * `as any` / type-suppression checks to prevent false positives on mock setups, while
+ * STILL enforcing .skip/.only and Harness forbidDiffRegex guards.
  */
-export function analyzeDiffCodeSmells(diffText) {
+export function analyzeDiffCodeSmells(diffText, { harnessDiffGuards = [] } = {}) {
   if (!diffText) return [];
   const added = [];
-  let currentFile = null;
 
-  for (const line of diffText.split("\n")) {
-    if (line.startsWith("+++ b/")) {
-      currentFile = line.slice(6).trim();
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      added.push({ file: currentFile, text: line.slice(1) });
+  for (const section of splitUnifiedDiffByFile(diffText)) {
+    for (const { text, type } of diffLines(section.lines)) {
+      if (type === "body" && text.startsWith("+")) added.push({ file: section.file, text: text.slice(1) });
     }
   }
 
   if (added.length === 0) return [];
 
   const smells = [];
-  const addedJoined = added.map((a) => a.text).join("\n");
+  const nonTestAdded = added.filter((a) => !isTestFilePath(a.file));
+  const nonTestJoined = nonTestAdded.map((a) => a.text).join("\n");
 
-  // 1. Silent / swallowed exceptions (classic defensive anti-pattern)
+  // 1. Silent / swallowed exceptions (exempt test files)
   if (
-    /catch\s*(\([^)]*\))?\s*\{\s*(\/\/[^\n]*)?\s*\}/.test(addedJoined) ||
-    /except(\s+[\w.]+(\s+as\s+\w+)?)?:\s*\n\s*(pass|\.\.\.)\b/.test(addedJoined)
+    nonTestAdded.length > 0 &&
+    (/catch\s*(\([^)]*\))?\s*\{\s*(\/\/[^\n]*)?\s*\}/.test(nonTestJoined) ||
+      /except(\s+[\w.]+(\s+as\s+\w+)?)?:\s*\n\s*(pass|\.\.\.)\b/.test(nonTestJoined))
   ) {
     smells.push({
       smell: "swallowed_error",
@@ -253,8 +283,8 @@ export function analyzeDiffCodeSmells(diffText) {
     });
   }
 
-  // 2. Lint / type suppressions to mask broken code
-  const bypassMatches = added.filter((a) =>
+  // 2. Lint / type suppressions to mask broken code (exempt test files)
+  const bypassMatches = nonTestAdded.filter((a) =>
     /(@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable|#\s*type:\s*ignore|#\s*noqa\b|\bas\s+any\b)/.test(
       a.text,
     ),
@@ -263,12 +293,14 @@ export function analyzeDiffCodeSmells(diffText) {
     smells.push({
       smell: "type_or_lint_bypass",
       count: bypassMatches.length,
-      samples: bypassMatches.slice(0, 3).map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+      samples: bypassMatches
+        .slice(0, 3)
+        .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
       message: `Added ${bypassMatches.length} type/lint suppression(s) (e.g., @ts-ignore / eslint-disable / as any).`,
     });
   }
 
-  // 3. Test weakening / skipping
+  // 3. Test weakening / skipping (enforced across ALL files including tests)
   const skipMatches = added.filter((a) =>
     /\b(it|test|describe)\.(skip|only)\s*\(|\b(xit|xdescribe|xtest)\s*\(|@pytest\.mark\.skip\b|\bt\.Skip\s*\(/.test(
       a.text,
@@ -278,22 +310,24 @@ export function analyzeDiffCodeSmells(diffText) {
     smells.push({
       smell: "test_skipped",
       count: skipMatches.length,
-      samples: skipMatches.slice(0, 3).map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+      samples: skipMatches
+        .slice(0, 3)
+        .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
       message: `Added ${skipMatches.length} skipped/focused test directive(s) (.skip/.only/pytest.mark.skip).`,
     });
   }
 
-  // 4. Excessive defensive try/catch or typeof/null boilerplate density
-  const tryCount = added.filter((a) => /^\s*try\s*[\{:]/.test(a.text)).length;
-  const redundantTypeofCount = added.filter((a) =>
+  // 4. Excessive defensive try/catch or typeof/null boilerplate density (exempt test files)
+  const tryCount = nonTestAdded.filter((a) => /^\s*try\s*[\{:]/.test(a.text)).length;
+  const redundantTypeofCount = nonTestAdded.filter((a) =>
     /\btypeof\s+\w+\s*[!=]==?\s*["']undefined["']/.test(a.text),
   ).length;
-  if (tryCount >= 4 && added.length <= 120) {
+  if (tryCount >= 4 && nonTestAdded.length <= 120) {
     smells.push({
       smell: "defensive_bloat",
       tryCount,
-      addedLines: added.length,
-      message: `High defensive boilerplate density: ${tryCount} try blocks in ${added.length} added lines.`,
+      addedLines: nonTestAdded.length,
+      message: `High defensive boilerplate density: ${tryCount} try blocks in ${nonTestAdded.length} added lines.`,
     });
   } else if (redundantTypeofCount >= 4) {
     smells.push({
@@ -303,12 +337,100 @@ export function analyzeDiffCodeSmells(diffText) {
     });
   }
 
+  // 5. Harness 2.0 custom forbidDiffRegex guards (enforced across ALL files, input-bounded)
+  for (const guard of harnessDiffGuards || []) {
+    if (!guard?.pattern) continue;
+    const re = new RegExp(guard.pattern, "i");
+    const matches = added.filter((a) => re.test(a.text.slice(0, 2000)));
+    if (matches.length > 0) {
+      smells.push({
+        smell: `harness_diff_guard:${guard.lessonId || guard.pattern}`,
+        lessonId: guard.lessonId || null,
+        rule: guard.rule || null,
+        pattern: guard.pattern,
+        count: matches.length,
+        samples: matches
+          .slice(0, 3)
+          .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+        message: `Matched Harness forbidDiffRegex (${guard.pattern}): ${guard.rule || "forbidden diff pattern"}`,
+      });
+    }
+  }
+
   return smells;
 }
 
 export function normalizeCommandSignature(command) {
   const raw = Array.isArray(command) ? command.join(" ") : String(command || "");
   return raw.replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+export function stripShellWrapper(command) {
+  let s = (Array.isArray(command) ? command.join(" ") : String(command || ""))
+    .replace(/\s+/g, " ")
+    .trim();
+  const m = s.match(/^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/);
+  if (m) {
+    s = m[1].trim();
+    if (
+      (s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'"))
+    ) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function stripLeadingEnvAssignments(segment) {
+  let s = String(segment || "").trim();
+  while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/.test(s)) {
+    s = s.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/, "").trim();
+  }
+  return s;
+}
+
+export function commandMatchesVerifySpec(executedCmd, spec) {
+  const cleanSpec = stripLeadingEnvAssignments(stripShellWrapper(spec));
+  if (!cleanSpec) return false;
+  const cleanExec = stripShellWrapper(executedCmd);
+  if (!cleanExec) return false;
+
+  const command = stripLeadingEnvAssignments(cleanExec);
+  if (command === cleanSpec) return true;
+  return !/[;&|<>\x60$()\r\n]/.test(String(executedCmd)) && command.startsWith(cleanSpec + " ");
+}
+
+export function tryParseStructuredDelivery(text) {
+  if (!text || typeof text !== "string") return null;
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (!candidate.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.summary === "string" &&
+      Array.isArray(parsed.changedFiles)
+    ) {
+      return {
+        summary: parsed.summary,
+        changedFiles: parsed.changedFiles.map(String),
+        publicApiChanges: Array.isArray(parsed.publicApiChanges)
+          ? parsed.publicApiChanges.map(String)
+          : [],
+        verificationCommandsRun: Array.isArray(parsed.verificationCommandsRun)
+          ? parsed.verificationCommandsRun
+          : [],
+        risks: Array.isArray(parsed.risks) ? parsed.risks.map(String) : [],
+      };
+    }
+  } catch {
+    // Plain prose reply
+  }
+  return null;
 }
 
 function truncateTail(str, maxChars) {
@@ -345,9 +467,10 @@ export class ThreadMonitor {
     this.name = config.name || null;
     this.cwd = config.cwd || process.cwd();
     this.model = config.model || null;
+    this.effort = config.effort || null;
     this.sandbox = config.sandbox || "workspace-write";
     this.mode = config.mode || "balanced"; // "balanced" | "strict" | "autonomous"
-    this.heartbeatSec = Number(config.heartbeatSec) || 180;
+    this.heartbeatSec = Number(config.heartbeatSec) || 120;
     this.stallSec =
       config.stallSec !== undefined ? Number(config.stallSec) : 120;
     this.allowedPaths = Array.isArray(config.allowedPaths)
@@ -361,6 +484,7 @@ export class ThreadMonitor {
     this.harnessGuards = config.harnessGuards || {
       commandGuards: [],
       forbidPathGuards: [],
+      forbidDiffGuards: [],
     };
     this.injectedLessonIds = Array.isArray(config.injectedLessonIds)
       ? config.injectedLessonIds
@@ -375,7 +499,53 @@ export class ThreadMonitor {
       typeof config.onAutoInterrupt === "function"
         ? config.onAutoInterrupt
         : null;
+    this.onHarnessGuardHit =
+      typeof config.onHarnessGuardHit === "function"
+        ? config.onHarnessGuardHit
+        : null;
+    this.onTurnCompleted =
+      typeof config.onTurnCompleted === "function"
+        ? config.onTurnCompleted
+        : null;
+    this.onStateChange =
+      typeof config.onStateChange === "function"
+        ? config.onStateChange
+        : null;
+    this.onCompletionGateReject =
+      typeof config.onCompletionGateReject === "function"
+        ? config.onCompletionGateReject
+        : null;
+    this.onRequestResolved =
+      typeof config.onRequestResolved === "function"
+        ? config.onRequestResolved
+        : null;
+    this.askSupervisorEnabled = Boolean(config.askSupervisorEnabled);
+    this.requirePlanApproval = Boolean(config.requirePlanApproval);
+    this.planApprovedForTurnId = null;
+    this.autoCompact = Boolean(config.autoCompact);
+    this.worktreeInfo = config.worktreeInfo || null;
+    this.reviewSourceThreadId = config.reviewSourceThreadId || null;
+    this.lastReviewReport = null;
+    this.lastStructuredDelivery = null;
+    this.structuredDelivery = Boolean(config.structuredDelivery);
+    this.verifyCommands = Array.isArray(config.verifyCommands)
+      ? config.verifyCommands.map((c) => String(c || "").trim()).filter(Boolean)
+      : [];
+    this.maxVerifyRetries = Math.max(
+      0,
+      Math.min(3, Number(config.maxVerifyRetries ?? 2)),
+    );
+    this.verifyRetryCount = 0;
+    this.lastFileChangeSeq = 0;
+    this.verifyResultsByCmd = new Map(); // spec -> { passed, exitCode, seq, cwd }
+    this.touchedFiles = new Set(); // files modified during this session
+    this.turnWorkspaces = new Map();
+    this.touchedFilesByTurn = new Map(); // turnId -> Map<absolute path, last observed fingerprint>
+    this.lastUserPrompt = "";
+    this.sessionBaseSnapshot = null;
+    this.turnSnapshots = new Map(); // turnId -> GitSnapshot metadata
     this.autoInterruptedTurnId = null;
+    this.autoInterruptInFlightTurnId = null;
     this.createdAt = Date.now();
 
     // Active turn & thread runtime state
@@ -393,6 +563,7 @@ export class ThreadMonitor {
     this.turnHistory = []; // [{ turnId, status, startedAt, completedAt }]
     this.tokenUsage = null;
     this.contextPressureAlerted = false;
+    this.compactionCount = 0;
     this.failureSignals = []; // structured records for post-turn harness learning
 
     // Telemetry buffers
@@ -403,12 +574,14 @@ export class ThreadMonitor {
     this.lastPlanSignature = null;
     this.reasoningSummaries = []; // completed or rolling chunks
     this.currentReasoningText = "";
-    this.agentMessages = []; // completed messages
+    this.agentMessages = []; // completed assistant messages (up to 40, full text)
+    this.conversationMessages = []; // chronological user + assistant transcript (up to 60)
     this.currentAgentMessage = "";
     this.commands = []; // recent command summaries
     this.commandsById = new Map();
     this.fileChangeCounts = new Map(); // path -> count in current turn
     this.diffText = "";
+    this.diffHash = "";
     this.diffStats = { files: [], addedLines: 0, removedLines: 0, totalChangedLines: 0 };
     this.nextDiffAlertThreshold = this.maxDiffLines;
     this.autoApprovedLog = [];
@@ -424,6 +597,7 @@ export class ThreadMonitor {
     this.readOnlyHintInterval = Number(config.readOnlyHintInterval) || 8;
     this.alertedScopeFiles = new Set();
     this.alertedSmells = new Set();
+    this.recordedGuardHits = new Set(); // `${turnId}:${lessonId}`
     this.alertedLoopCount = 0;
 
     // Event ring buffer + wake queue
@@ -437,6 +611,7 @@ export class ThreadMonitor {
   }
 
   resetTurnTelemetry(turnId) {
+    if (!this.touchedFilesByTurn.has(turnId)) this.touchedFilesByTurn.set(turnId, new Map());
     this.activeTurnId = turnId;
     this.turnStatus = "inProgress";
     this.turnStartedAt = Date.now();
@@ -447,6 +622,8 @@ export class ThreadMonitor {
     this.activeItemId = null;
     this.activeItemStartedAt = null;
     this.autoInterruptedTurnId = null;
+    this.autoInterruptInFlightTurnId = null;
+    this.planApprovedForTurnId = null;
     this.lastPlanSignature = null;
     this.currentReasoningText = "";
     this.currentAgentMessage = "";
@@ -458,6 +635,7 @@ export class ThreadMonitor {
     this.fileChangeCounts.clear();
     this.alertedScopeFiles.clear();
     this.alertedSmells.clear();
+    this.recordedGuardHits.clear();
     this.alertedLoopCount = 0;
     this.nextDiffAlertThreshold = this.maxDiffLines;
     // Clear stale turn completion triggers from earlier turns
@@ -496,7 +674,7 @@ export class ThreadMonitor {
     const items = Array.isArray(turn.items) ? turn.items : [];
     for (const item of items) {
       if (!item?.id) continue;
-      this.itemsById.set(item.id, item);
+      this._storeItem(item);
       if (item.status === "inProgress") {
         this.activeItemId = item.id;
         this.activeItemStartedAt = Date.now();
@@ -513,9 +691,7 @@ export class ThreadMonitor {
           startedAt: startedMs,
           completedAt: item.status === "inProgress" ? null : completedMs,
         };
-        this.commandsById.set(item.id, entry);
-        this.commands.push(entry);
-        if (this.commands.length > 40) this.commands.shift();
+        this._pushCommandEntry(entry);
       } else if (item.type === "reasoning") {
         const text = Array.isArray(item.summary)
           ? item.summary.join("\n")
@@ -528,14 +704,23 @@ export class ThreadMonitor {
           });
           if (this.reasoningSummaries.length > 20) this.reasoningSummaries.shift();
         }
+      } else if (item.type === "userMessage") {
+        const rawText = Array.isArray(item.content)
+          ? item.content
+              .filter((c) => c?.type === "text" && c.text)
+              .map((c) => c.text)
+              .join("\n")
+          : String(item.text || "");
+        if (rawText.trim()) {
+          this.recordUserMessage(rawText.trim(), turn.id, item.id);
+        }
       } else if (item.type === "agentMessage" && item.text) {
-        this.agentMessages.push({
+        this._recordAssistantMessage({
           itemId: item.id,
           phase: item.phase || null,
-          ts: Date.now(),
+          turnId: turn.id,
           text: String(item.text).trim(),
         });
-        if (this.agentMessages.length > 30) this.agentMessages.shift();
       } else if (item.type === "plan" && item.text) {
         this.plan = {
           explanation: String(item.text).trim(),
@@ -645,41 +830,308 @@ export class ThreadMonitor {
     this._notifyWaiters(reason);
   }
 
+  _storeItem(item) {
+    if (!item?.id) return;
+    // Cap retained aggregatedOutput so long sessions do not leak megabytes in itemsById
+    const safeItem =
+      typeof item.aggregatedOutput === "string" && item.aggregatedOutput.length > 4000
+        ? { ...item, aggregatedOutput: truncateTail(item.aggregatedOutput, 4000) }
+        : item;
+    this.itemsById.set(item.id, safeItem);
+    if (this.itemsById.size > 120) {
+      const protectedIds = new Set();
+      if (this.activeItemId) protectedIds.add(this.activeItemId);
+      for (const req of this.pendingRequests.values()) {
+        if (req.itemId) protectedIds.add(req.itemId);
+      }
+      for (const id of this.itemsById.keys()) {
+        if (this.itemsById.size <= 100) break;
+        if (protectedIds.has(id)) continue;
+        this.itemsById.delete(id);
+      }
+    }
+  }
+
+  _pushCommandEntry(cmdEntry) {
+    this.commandsById.set(cmdEntry.itemId, cmdEntry);
+    this.commands.push(cmdEntry);
+    while (this.commands.length > 40) {
+      const evicted = this.commands.shift();
+      if (evicted?.itemId && evicted.itemId !== this.activeItemId) {
+        this.commandsById.delete(evicted.itemId);
+      }
+    }
+  }
+
+  recordUserMessage(text, turnId = null, itemId = null) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    const id = itemId || `usr_${crypto.randomUUID()}`;
+    if (this.conversationMessages.some((m) => m.id === id)) return;
+    const tid = turnId || this.activeTurnId;
+    if (itemId && tid) {
+      const local = this.conversationMessages.find(m => m.turnId === tid && m.role === "user" && m.id.startsWith("usr_") && m.text === clean.slice(0, 16000));
+      if (local) {
+        local.id = itemId;
+        return;
+      }
+    }
+    this.conversationMessages.push({
+      id,
+      role: "user",
+      phase: "user",
+      turnId: turnId || this.activeTurnId || null,
+      ts: Date.now(),
+      text: clean.slice(0, 16000),
+    });
+    if (this.conversationMessages.length > 60) {
+      this.conversationMessages.shift();
+    }
+  }
+
+  _recordAssistantMessage({ itemId, phase = null, turnId = null, text }) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    const id = itemId || `msg_${Date.now()}_${this.seq + 1}`;
+    const bounded = clean.slice(0, 32000);
+    if (!this.agentMessages.some((m) => m.itemId === id)) {
+      this.agentMessages.push({
+        itemId: id,
+        phase,
+        turnId: turnId || this.activeTurnId || null,
+        ts: Date.now(),
+        text: bounded,
+      });
+      if (this.agentMessages.length > 40) {
+        this.agentMessages.shift();
+      }
+    }
+    if (!this.conversationMessages.some((m) => m.id === id)) {
+      this.conversationMessages.push({
+        id,
+        role: "assistant",
+        phase,
+        turnId: turnId || this.activeTurnId || null,
+        ts: Date.now(),
+        text: bounded,
+      });
+      if (this.conversationMessages.length > 60) {
+        this.conversationMessages.shift();
+      }
+    }
+  }
+
+  recordTouchedFiles(paths, turnId = this.activeTurnId, written = false, repoRelative = false) {
+    if (!turnId) return;
+    const workspace = this.turnWorkspaces.get(turnId) ?? this.turnSnapshots.get(turnId);
+    if (!this.touchedFilesByTurn.has(turnId)) this.touchedFilesByTurn.set(turnId, new Map());
+    const files = this.touchedFilesByTurn.get(turnId);
+    const cwd = workspace?.cwd || this.cwd;
+    for (const p of paths) {
+      const base = repoRelative && workspace?.repoRoot ? workspace.repoRoot : cwd;
+      const abs = path.resolve(base, p);
+      this.touchedFiles.add(p);
+      if (!files.has(abs)) files.set(abs, undefined);
+      if (written) files.set(abs, capturePathFingerprint(workspace, abs));
+    }
+  }
+
+  rollbackTurnIds(turnId) {
+    const ids = [...this.touchedFilesByTurn.keys()];
+    const index = turnId ? ids.indexOf(turnId) : 0;
+    return index < 0 ? [] : ids.slice(index);
+  }
+
+  getTouchedFilesForTurn(turnId) {
+    return [...new Set(this.rollbackTurnIds(turnId).flatMap(id => [...this.touchedFilesByTurn.get(id).keys()]))];
+  }
+
+  restoreOptions(turnId) {
+    const expectedContents = new Map();
+    for (const id of this.rollbackTurnIds(turnId)) {
+      for (const [file, fingerprint] of this.touchedFilesByTurn.get(id)) {
+        expectedContents.set(file, fingerprint);
+      }
+    }
+    return {
+      worktreePath: this.worktreeInfo?.cleanedUp ? null : this.worktreeInfo?.worktreePath,
+      touchedPaths: this.getTouchedFilesForTurn(turnId),
+      expectedContents,
+    };
+  }
+
+  isPlanGateBlocking() {
+    if (!this.requirePlanApproval) return false;
+    return !this.activeTurnId || this.planApprovedForTurnId !== this.activeTurnId;
+  }
+
+  markPlanApproved(turnId = null) {
+    const tid = turnId || this.activeTurnId;
+    if (tid) {
+      this.planApprovedForTurnId = tid;
+    }
+  }
+
+  confirmAutoInterrupt(turnId, succeeded, error = null) {
+    if (succeeded) {
+      this.autoInterruptedTurnId = turnId;
+      if (this.autoInterruptInFlightTurnId === turnId) {
+        this.autoInterruptInFlightTurnId = null;
+      }
+    } else {
+      if (this.autoInterruptInFlightTurnId === turnId) {
+        this.autoInterruptInFlightTurnId = null;
+      }
+      if (this.autoInterruptedTurnId === turnId) {
+        this.autoInterruptedTurnId = null;
+      }
+      this.recordEvent("watchdog_auto_interrupt_failed", { turnId, error });
+    }
+  }
+
+  invalidateStalePendingRequests(reason = "transport_disconnected") {
+    const cleared = [];
+    for (const [reqId, req] of [...this.pendingRequests.entries()]) {
+      this.pendingRequests.delete(reqId);
+      this.rpcIdToRequestId.delete(req.rpcId);
+      cleared.push(reqId);
+    }
+    if (cleared.length > 0) {
+      this.unackedTriggers = this.unackedTriggers.filter(
+        (t) => !cleared.includes(t.detail?.requestId),
+      );
+      this.recordEvent("pending_requests_invalidated", {
+        reason,
+        requestIds: cleared,
+      });
+      this._emitStateChange("pending_invalidated");
+    }
+    return cleared;
+  }
+
   _emitAnomaly(detail) {
     const shouldBrake =
       this.turnStatus === "inProgress" &&
       Boolean(this.activeTurnId) &&
       this.autoInterruptOn.has(detail.anomalyType) &&
       this.autoInterruptedTurnId !== this.activeTurnId &&
+      this.autoInterruptInFlightTurnId !== this.activeTurnId &&
       Boolean(this.onAutoInterrupt);
 
     if (shouldBrake) {
       const targetTurnId = this.activeTurnId;
-      this.autoInterruptedTurnId = targetTurnId;
+      this.autoInterruptInFlightTurnId = targetTurnId;
+      detail.autoInterruptRequested = true;
       detail.autoInterrupted = true;
       this.recordEvent("watchdog_auto_interrupt", {
         turnId: targetTurnId,
         anomalyType: detail.anomalyType,
       });
       try {
-        this.onAutoInterrupt({
+        const res = this.onAutoInterrupt({
           threadId: this.threadId,
           turnId: targetTurnId,
           anomaly: detail,
         });
+        // If callback is synchronous (returns non-Promise), confirm immediately;
+        // async callbacks confirm/clear via monitor.confirmAutoInterrupt(turnId, ok).
+        if (!res || typeof res.then !== "function") {
+          this.confirmAutoInterrupt(targetTurnId, true);
+        }
       } catch {
-        // Non-fatal: anomaly still wakes supervisor
+        this.confirmAutoInterrupt(targetTurnId, false);
+        detail.autoInterrupted = false;
       }
     } else {
+      detail.autoInterruptRequested = false;
       detail.autoInterrupted = false;
     }
 
     this.pushTrigger("anomaly", detail);
   }
 
+  setVerifyContract({
+    verifyCommands = undefined,
+    maxVerifyRetries = undefined,
+    structuredDelivery = undefined,
+  } = {}) {
+    if (Array.isArray(verifyCommands)) {
+      this.verifyCommands = verifyCommands
+        .map((c) => String(c || "").trim())
+        .filter(Boolean);
+    }
+    if (maxVerifyRetries !== undefined) {
+      this.maxVerifyRetries = Math.max(0, Math.min(3, Number(maxVerifyRetries)));
+    }
+    if (structuredDelivery !== undefined) {
+      this.structuredDelivery = Boolean(structuredDelivery);
+    }
+    this.verifyRetryCount = 0;
+    this.lastFileChangeSeq = 0;
+    this.verifyResultsByCmd.clear();
+  }
+
+  getMissingVerifyCommands() {
+    if (!this.verifyCommands || this.verifyCommands.length === 0) return [];
+    const missing = [];
+    for (const spec of this.verifyCommands) {
+      const rec = this.verifyResultsByCmd.get(spec);
+      const valid =
+        rec?.passed === true &&
+        rec.seq > 0 &&
+        (this.lastFileChangeSeq === 0 || rec.seq > this.lastFileChangeSeq);
+      if (!valid) {
+        missing.push(spec);
+      }
+    }
+    return missing;
+  }
+
+  getCompletionGateStatus() {
+    if (!this.verifyCommands || this.verifyCommands.length === 0) return null;
+    const missingCommands = this.getMissingVerifyCommands();
+    return {
+      enabled: true,
+      verifyCommands: [...this.verifyCommands],
+      passed: missingCommands.length === 0,
+      missingCommands,
+      retryCount: this.verifyRetryCount,
+      maxVerifyRetries: this.maxVerifyRetries,
+      retriesExhausted:
+        missingCommands.length > 0 &&
+        this.verifyRetryCount >= this.maxVerifyRetries,
+    };
+  }
+
+  _notifyGuardHit(lessonId, guardType, detail = {}) {
+    if (!lessonId) return;
+    const hitKey = `${this.activeTurnId || "idle"}:${lessonId}:${guardType}`;
+    if (this.recordedGuardHits.has(hitKey)) return;
+    this.recordedGuardHits.add(hitKey);
+    if (this.onHarnessGuardHit) {
+      this.onHarnessGuardHit({
+        threadId: this.threadId,
+        cwd: this.cwd,
+        lessonId,
+        guardType,
+        detail,
+      });
+    }
+  }
+
+  _emitStateChange(reason) {
+    if (this.onStateChange) {
+      this.onStateChange({ threadId: this.threadId, reason });
+    }
+  }
+
   _notifyWaiters(reason) {
     for (const waiter of [...this.waiters]) {
-      if (!waiter.wakeOn || waiter.wakeOn.has(reason)) {
+      if (
+        !waiter.wakeOn ||
+        waiter.wakeOn.has(reason) ||
+        (reason === "plan_approval" && waiter.wakeOn.has("plan_ready"))
+      ) {
         waiter.wake(reason);
       }
     }
@@ -699,6 +1151,18 @@ export class ThreadMonitor {
       case "thread/status/changed": {
         this.threadStatus = params?.status?.type || params?.status || this.threadStatus;
         this.recordEvent("thread_status", { status: this.threadStatus });
+        this._emitStateChange("thread_status");
+        break;
+      }
+
+      case "thread/compacted": {
+        this.contextPressureAlerted = false;
+        this.compactionCount += 1;
+        this.recordEvent("thread_compacted", {
+          turnId: params?.turnId || this.activeTurnId,
+          compactionCount: this.compactionCount,
+        });
+        this._emitStateChange("thread_compacted");
         break;
       }
 
@@ -747,6 +1211,7 @@ export class ThreadMonitor {
           if (!this.turnStartedAt) this.turnStartedAt = Date.now();
         }
         this.recordEvent("turn_started", { turnId: this.activeTurnId });
+        this._emitStateChange("turn_started");
         break;
       }
 
@@ -783,7 +1248,19 @@ export class ThreadMonitor {
       case "turn/diff/updated": {
         if (this._isStaleTurnNotification(params)) break;
         const diff = params?.diff || "";
+        const nextHash = computeDiffHash(diff);
+        if (nextHash && nextHash !== this.diffHash) {
+          this.lastFileChangeSeq = this.seq + 1;
+        }
+        const previousSections = new Map(splitUnifiedDiffByFile(this.diffTurnId === params.turnId ? this.diffText : "").map(s => [s.file, s.lines.join("\n")]));
+        for (const section of splitUnifiedDiffByFile(diff)) {
+          if (section.lines.join("\n") !== previousSections.get(section.file)) {
+            this.recordTouchedFiles(section.paths, params.turnId || this.activeTurnId, true, true);
+          }
+        }
+        this.diffTurnId = params.turnId || this.activeTurnId;
         this.diffText = diff;
+        this.diffHash = nextHash;
         this.diffStats = parseUnifiedDiffStats(diff);
         this.consecutiveReadOnlyChecks = 0;
         this.readOnlyRepeatCounts.clear();
@@ -802,7 +1279,7 @@ export class ThreadMonitor {
         if (this._isStaleTurnNotification(params)) break;
         const item = params?.item;
         if (!item?.id) break;
-        this.itemsById.set(item.id, item);
+        this._storeItem(item);
         this.activeItemId = item.id;
         this.activeItemStartedAt = Date.now();
         this.recordEvent("item_started", {
@@ -822,11 +1299,10 @@ export class ThreadMonitor {
             startedAt: Date.now(),
             completedAt: null,
           };
-          this.commandsById.set(item.id, cmdEntry);
-          this.commands.push(cmdEntry);
-          if (this.commands.length > 40) this.commands.shift();
+          this._pushCommandEntry(cmdEntry);
         } else if (item.type === "fileChange") {
           const paths = extractFilePathsFromChangeItem(item);
+          this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId);
           this._checkScopeViolations(paths, "file_change_started");
         }
         break;
@@ -858,7 +1334,7 @@ export class ThreadMonitor {
         if (delta) {
           this.currentAgentMessage = truncateTail(
             this.currentAgentMessage + delta,
-            16000,
+            48000,
           );
         }
         break;
@@ -880,8 +1356,9 @@ export class ThreadMonitor {
         const itemId = params?.itemId;
         const existing = this.itemsById.get(itemId) || { id: itemId, type: "fileChange" };
         const updated = { ...existing, changes: params?.changes || existing.changes || [] };
-        this.itemsById.set(itemId, updated);
+        this._storeItem(updated);
         const paths = extractFilePathsFromChangeItem(updated);
+        this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId);
         this._checkScopeViolations(paths, "file_patch_updated");
         break;
       }
@@ -890,7 +1367,7 @@ export class ThreadMonitor {
         if (this._isStaleTurnNotification(params)) break;
         const item = params?.item;
         if (!item?.id) break;
-        this.itemsById.set(item.id, item);
+        this._storeItem(item);
         if (this.activeItemId === item.id) {
           this.activeItemId = null;
           this.activeItemStartedAt = null;
@@ -935,18 +1412,25 @@ export class ThreadMonitor {
               }
             }
           }
+        } else if (item.type === "userMessage") {
+          const rawText = Array.isArray(item.content)
+            ? item.content
+                .filter((c) => c?.type === "text" && c.text)
+                .map((c) => c.text)
+                .join("\n")
+            : String(item.text || "");
+          if (rawText.trim()) {
+            this.recordUserMessage(rawText.trim(), params?.turnId || this.activeTurnId, item.id);
+          }
         } else if (item.type === "agentMessage") {
           const text = String(item.text || this.currentAgentMessage || "").trim();
           if (text) {
-            this.agentMessages.push({
+            this._recordAssistantMessage({
               itemId: item.id,
               phase: item.phase || null,
-              ts: Date.now(),
+              turnId: params?.turnId || this.activeTurnId,
               text,
             });
-            if (this.agentMessages.length > 30) {
-              this.agentMessages.shift();
-            }
           }
           this.currentAgentMessage = "";
         } else if (item.type === "commandExecution") {
@@ -963,23 +1447,55 @@ export class ThreadMonitor {
             entry.outputTail = truncateTail(item.aggregatedOutput, 4000);
           }
           if (!this.commandsById.has(item.id)) {
-            this.commandsById.set(item.id, entry);
-            this.commands.push(entry);
+            this._pushCommandEntry(entry);
+          }
+          // P1-4: record BOTH pass and fail results (failure immediately invalidates prior pass)
+          // and require command cwd to be inside workspace when present.
+          if (
+            this.verifyCommands.length > 0 &&
+            entry.exitCode !== null &&
+            entry.exitCode !== undefined
+          ) {
+            const cwdMatches =
+              !entry.cwd || !this.cwd || isPathInsideRoot(entry.cwd, this.cwd);
+            if (cwdMatches) {
+              for (const spec of this.verifyCommands) {
+                if (commandMatchesVerifySpec(entry.command, spec)) {
+                  this.verifyResultsByCmd.set(spec, {
+                    passed: entry.exitCode === 0,
+                    exitCode: entry.exitCode,
+                    seq: this.seq,
+                    cwd: entry.cwd || this.cwd,
+                  });
+                }
+              }
+            }
           }
           this._checkCommandLoop(entry);
         } else if (item.type === "fileChange") {
           this.consecutiveReadOnlyChecks = 0;
           this.readOnlyRepeatCounts.clear();
+          this.lastFileChangeSeq = this.seq;
           const paths = extractFilePathsFromChangeItem(item);
+          this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId, item.status !== "failed" && item.status !== "declined");
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
+        } else if (item.type === "contextCompaction") {
+          this.contextPressureAlerted = false;
+          this.compactionCount += 1;
+          this.recordEvent("thread_compacted", {
+            itemId: item.id,
+            compactionCount: this.compactionCount,
+          });
+          this._emitStateChange("thread_compacted");
         }
         break;
       }
 
       case "turn/completed": {
         const turn = params?.turn || {};
-        const status = turn.status || "completed";
+        let status = turn.status || "completed";
+        let turnError = turn.error || null;
         const turnId = turn.id || this.activeTurnId;
         const completedAt = Date.now();
 
@@ -1005,9 +1521,71 @@ export class ThreadMonitor {
           break;
         }
 
+        // Parse optional structured delivery JSON if present on latest agent message
+        const finalMsg =
+          this.agentMessages[this.agentMessages.length - 1]?.text ||
+          this.currentAgentMessage ||
+          "";
+        const parsedDelivery = tryParseStructuredDelivery(finalMsg);
+        if (parsedDelivery) {
+          this.lastStructuredDelivery = parsedDelivery;
+        }
+
+        // Completion Gate (Zero-token verification bounce):
+        // If verifyCommands were declared and any command has NOT passed AFTER the last fileChange,
+        // silently bounce Codex back to run & pass verification (up to maxVerifyRetries) without waking Antigravity!
+        if (status === "completed" && this.verifyCommands.length > 0) {
+          const missingCommands = this.getMissingVerifyCommands();
+          if (
+            missingCommands.length > 0 &&
+            this.verifyRetryCount < this.maxVerifyRetries &&
+            this.onCompletionGateReject
+          ) {
+            this.verifyRetryCount += 1;
+            const gateDetail = {
+              turnId,
+              missingCommands,
+              attempt: this.verifyRetryCount,
+              maxVerifyRetries: this.maxVerifyRetries,
+              lastFileChangeSeq: this.lastFileChangeSeq,
+            };
+            this.recordEvent("completion_gate_rejected", gateDetail);
+            this.recordFailureSignal("completion_gate_rejected", {
+              ...gateDetail,
+              message: `Attempted to complete without passing verification command(s) after final edit: ${missingCommands.join(", ")}`,
+            });
+            // Stay logically inProgress so active codex_watch keeps waiting silently during the auto-bounce
+            this.turnStatus = "inProgress";
+            this.lastCompletedTurnId = turnId;
+            if (this.activeTurnId === turnId) {
+              this.activeTurnId = null;
+            }
+            this.activeItemId = null;
+            this.activeItemStartedAt = null;
+            this._emitStateChange("completion_gate_rejected");
+            try {
+              this.onCompletionGateReject({
+                threadId: this.threadId,
+                ...gateDetail,
+              });
+            } catch (err) {
+              this.turnStatus = "failed";
+              this.turnError = err.message;
+              this.turnCompletedAt = completedAt;
+              this.pushTrigger("turn_failed", { turnId, error: this.turnError });
+            }
+            break;
+          }
+          if (missingCommands.length) {
+            status = "failed";
+            turnError = "Verification failed: " + missingCommands.join(", ");
+            Object.assign(this.turnHistory.at(-1), { status, error: turnError });
+          }
+        }
+
         this.turnStatus = status;
         this.turnCompletedAt = completedAt;
-        this.turnError = turn.error || null;
+        this.turnError = turnError;
         this.lastCompletedTurnId = turnId;
         if (this.activeTurnId === turnId) {
           this.activeTurnId = null;
@@ -1015,7 +1593,7 @@ export class ThreadMonitor {
         this.activeItemId = null;
         this.activeItemStartedAt = null;
 
-        this.recordEvent("turn_completed", { turnId, status, error: this.turnError });
+        this.recordEvent(status === "failed" ? "turn_failed" : "turn_completed", { turnId, status, error: this.turnError });
 
         const reason =
           status === "interrupted"
@@ -1030,6 +1608,15 @@ export class ThreadMonitor {
         } else {
           this.pushTrigger(reason, { turnId, status, error: this.turnError });
         }
+        this._emitStateChange(reason);
+        if (this.onTurnCompleted) {
+          this.onTurnCompleted({
+            threadId: this.threadId,
+            turnId,
+            status,
+            error: this.turnError,
+          });
+        }
         break;
       }
 
@@ -1043,6 +1630,9 @@ export class ThreadMonitor {
             requestId: reqKey,
             rpcId,
           });
+          if (this.onRequestResolved) {
+            this.onRequestResolved(reqKey);
+          }
         }
         break;
       }
@@ -1075,6 +1665,15 @@ export class ThreadMonitor {
         extraDangerousPatterns: this.extraDangerousPatterns,
         harnessCommandGuards: this.harnessGuards?.commandGuards || [],
       });
+
+      // P1-3 Phase Gate enforcement: block mutating commands until submit_plan is explicitly approved
+      if (
+        this.isPlanGateBlocking() &&
+        !isPlanReadOnlyCommand(params.command)
+      ) {
+        risk.reasons.push("plan_not_yet_approved");
+        risk.highRisk = true;
+      }
 
       const shouldAutoApprove =
         this.mode !== "strict" && !risk.highRisk;
@@ -1116,6 +1715,10 @@ export class ThreadMonitor {
         },
         createdAt: Date.now(),
       };
+      for (const r of risk.reasons || []) {
+        const m = String(r).match(/^harness_guard:([^:]+):/);
+        if (m) this._notifyGuardHit(m[1], "command", { command: risk.command });
+      }
       this._registerPendingRequest(pending, "approval_required");
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1130,6 +1733,12 @@ export class ThreadMonitor {
         allowedPaths: this.allowedPaths,
         harnessForbidPathGuards: this.harnessGuards?.forbidPathGuards || [],
       });
+
+      // P1-3 Phase Gate enforcement: NEVER auto-approve file writes before submit_plan is approved!
+      if (this.isPlanGateBlocking()) {
+        risk.reasons.push("plan_not_yet_approved");
+        risk.highRisk = true;
+      }
 
       const shouldAutoApprove =
         this.mode !== "strict" && !risk.highRisk;
@@ -1167,6 +1776,10 @@ export class ThreadMonitor {
         },
         createdAt: Date.now(),
       };
+      for (const r of risk.reasons || []) {
+        const m = String(r).match(/^harness_forbid_path:([^:]+):/);
+        if (m) this._notifyGuardHit(m[1], "forbid_path", { paths });
+      }
       this._registerPendingRequest(pending, "approval_required");
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1192,27 +1805,66 @@ export class ThreadMonitor {
     if (method === "item/tool/call") {
       const toolName = params?.tool || "unknown_tool";
       const isSupervisorCall = toolName === "ask_supervisor";
+      const isPlanApproval = toolName === "submit_plan";
+      const argsObj = params?.arguments ?? {};
+
+      if (isPlanApproval) {
+        const stepsArr = Array.isArray(argsObj.steps)
+          ? argsObj.steps.map((s) =>
+              typeof s === "string"
+                ? { step: s, status: "pending" }
+                : { step: String(s?.step || s), status: s?.status || "pending" },
+            )
+          : [];
+        this.plan = {
+          explanation: argsObj.summary
+            ? String(argsObj.summary)
+            : "Submitted synchronous implementation blueprint (0 files modified yet).",
+          steps: stepsArr,
+          filesToModify: Array.isArray(argsObj.filesToModify)
+            ? argsObj.filesToModify.map(String)
+            : [],
+          risks: Array.isArray(argsObj.risks) ? argsObj.risks.map(String) : [],
+          verification: Array.isArray(argsObj.verification)
+            ? argsObj.verification.map(String)
+            : [],
+          awaitingApproval: true,
+          turnId: params?.turnId || this.activeTurnId,
+          updatedAt: Date.now(),
+        };
+      }
+
       const pending = {
         requestId: nextRequestKey,
         rpcId,
-        kind: isSupervisorCall ? "ask_supervisor" : "dynamic_tool",
+        kind: isPlanApproval
+          ? "plan_approval"
+          : isSupervisorCall
+            ? "ask_supervisor"
+            : "dynamic_tool",
         method,
         threadId: this.threadId,
         turnId: params?.turnId || this.activeTurnId,
         itemId: params?.callId || null,
-        summary: isSupervisorCall
-          ? `Codex asked supervisor: ${params?.arguments?.question || JSON.stringify(params?.arguments || {})}`
-          : `Dynamic tool call: ${toolName}`,
+        summary: isPlanApproval
+          ? `Blueprint awaiting approval (${Array.isArray(argsObj.filesToModify) ? argsObj.filesToModify.length : 0} files, ${Array.isArray(argsObj.steps) ? argsObj.steps.length : 0} steps)`
+          : isSupervisorCall
+            ? `Codex asked supervisor: ${argsObj.question || JSON.stringify(argsObj)}`
+            : `Dynamic tool call: ${toolName}`,
         details: {
           tool: toolName,
           callId: params?.callId || null,
-          arguments: params?.arguments ?? {},
+          arguments: argsObj,
         },
         createdAt: Date.now(),
       };
       this._registerPendingRequest(
         pending,
-        isSupervisorCall ? "ask_supervisor" : "approval_required",
+        isPlanApproval
+          ? "plan_approval"
+          : isSupervisorCall
+            ? "ask_supervisor"
+            : "approval_required",
       );
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1269,6 +1921,7 @@ export class ThreadMonitor {
       kind: pending.kind,
       summary: pending.summary,
     });
+    this._emitStateChange("pending_request");
   }
 
   consumePendingRequest(requestId) {
@@ -1280,6 +1933,7 @@ export class ThreadMonitor {
     this.unackedTriggers = this.unackedTriggers.filter(
       (t) => t.detail?.requestId !== requestId,
     );
+    this._emitStateChange("pending_resolved");
     return req;
   }
 
@@ -1296,6 +1950,9 @@ export class ThreadMonitor {
       );
       if (sensitive || !allowed || matchedGuard) {
         this.alertedScopeFiles.add(p);
+        if (matchedGuard) {
+          this._notifyGuardHit(matchedGuard.lessonId, "forbid_path", { path: p, source });
+        }
         violations.push({
           path: p,
           reason: matchedGuard
@@ -1340,12 +1997,20 @@ export class ThreadMonitor {
   }
 
   _checkDiffSmells(diffText) {
-    const smells = analyzeDiffCodeSmells(diffText);
+    const smells = analyzeDiffCodeSmells(diffText, {
+      harnessDiffGuards: this.harnessGuards?.forbidDiffGuards || [],
+    });
     const fresh = smells.filter((s) => !this.alertedSmells.has(s.smell));
     if (fresh.length === 0) return;
 
     for (const s of fresh) {
       this.alertedSmells.add(s.smell);
+      if (s.lessonId) {
+        this._notifyGuardHit(s.lessonId, "forbid_diff_regex", {
+          pattern: s.pattern,
+          samples: s.samples,
+        });
+      }
     }
     const detail = {
       anomalyType: "code_smell",
@@ -1481,28 +2146,59 @@ export class ThreadMonitor {
   }
 
   /**
-   * Wait until a matching trigger fires or waitSeconds elapses (quiet heartbeat).
+   * Shared pending-request wake matcher used by both single-thread and
+   * multiplexed `codex_watch` so `wakeOn` filtering behaves identically.
    */
-  async watch({ waitSeconds, wakeOn } = {}) {
+  getReadyPendingReason(wakeSet = null) {
+    for (const req of this.pendingRequests.values()) {
+      const reason =
+        req.kind === "plan_approval"
+          ? "plan_approval"
+          : req.kind === "ask_supervisor"
+            ? "ask_supervisor"
+            : req.kind === "user_input"
+              ? "user_input"
+              : "approval_required";
+      const matches =
+        !wakeSet ||
+        wakeSet.has(reason) ||
+        (reason === "plan_approval" && wakeSet.has("plan_ready"));
+      if (matches) return reason;
+    }
+    return null;
+  }
+
+  hasReadyWake(wakeOn = null) {
+    const wakeSet =
+      Array.isArray(wakeOn) && wakeOn.length > 0 ? new Set(wakeOn) : null;
+    if (this.getReadyPendingReason(wakeSet)) return true;
+    return this.unackedTriggers.some(
+      (t) =>
+        !wakeSet ||
+        wakeSet.has(t.reason) ||
+        (t.reason === "plan_approval" && wakeSet.has("plan_ready")),
+    );
+  }
+
+  /**
+   * Wait until a matching trigger fires or waitSeconds elapses (quiet heartbeat).
+   * Supports an optional AbortSignal for zero-leak multi-thread Promise.race watching.
+   */
+  async watch({ waitSeconds, wakeOn, signal } = {}) {
+    if (signal?.aborted) {
+      return { aborted: true, threadId: this.threadId };
+    }
     const effectiveWaitSec = Math.max(
       1,
-      Math.min(600, Number(waitSeconds) || this.heartbeatSec || 180),
+      Math.min(600, Number(waitSeconds) || this.heartbeatSec || 120),
     );
     const wakeSet =
       Array.isArray(wakeOn) && wakeOn.length > 0 ? new Set(wakeOn) : null;
 
-    // 1. Immediate return if pending server requests exist
-    if (this.pendingRequests.size > 0) {
-      const firstPending = this.pendingRequests.values().next().value;
-      const reason =
-        firstPending.kind === "ask_supervisor"
-          ? "ask_supervisor"
-          : firstPending.kind === "user_input"
-            ? "user_input"
-            : "approval_required";
-      if (!wakeSet || wakeSet.has(reason)) {
-        return this.buildDigest(reason, this._drainMatchingTriggers(wakeSet));
-      }
+    // 1. Immediate return if any pending server request matches wakeSet
+    const pendingReason = this.getReadyPendingReason(wakeSet);
+    if (pendingReason) {
+      return this.buildDigest(pendingReason, this._drainMatchingTriggers(wakeSet));
     }
 
     // 2. Immediate return if unacked high-priority triggers already queued
@@ -1523,20 +2219,25 @@ export class ThreadMonitor {
       );
     }
 
-    // 4. Block on waiter until a trigger fires, a stall occurs, or quiet heartbeat expires
+    // 4. Block on waiter until a trigger fires, a stall occurs, abort signal fires, or quiet heartbeat expires
     const wokenReason = await new Promise((resolve) => {
       let done = false;
       let stallInterval = null;
+      const onAbort = () => finish("__aborted__");
       const finish = (reason) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         if (stallInterval) clearInterval(stallInterval);
+        if (signal) signal.removeEventListener("abort", onAbort);
         this.waiters.delete(waiter);
         resolve(reason);
       };
       const waiter = { wakeOn: wakeSet, wake: finish };
       const timer = setTimeout(() => finish("heartbeat"), effectiveWaitSec * 1000);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       if (this.stallSec > 0 && (!wakeSet || wakeSet.has("anomaly"))) {
         const checkIntervalMs = Math.min(5000, Math.max(250, Math.floor((this.stallSec * 1000) / 4)));
@@ -1565,6 +2266,10 @@ export class ThreadMonitor {
       this.waiters.add(waiter);
     });
 
+    if (wokenReason === "__aborted__") {
+      return { aborted: true, threadId: this.threadId };
+    }
+
     const drained = this._drainMatchingTriggers(wakeSet);
     const primaryReason =
       wokenReason === "heartbeat"
@@ -1592,6 +2297,7 @@ export class ThreadMonitor {
   _pickPrimaryReason(triggers) {
     if (!triggers || triggers.length === 0) return "heartbeat";
     const priority = [
+      "plan_approval",
       "ask_supervisor",
       "user_input",
       "approval_required",
@@ -1685,6 +2391,11 @@ export class ThreadMonitor {
           }
         : null;
 
+    const completionGate = this.getCompletionGateStatus();
+    const structuredDelivery =
+      this.lastStructuredDelivery ||
+      (latestAgentMsg ? tryParseStructuredDelivery(latestAgentMsg) : null);
+
     return {
       wakeReason,
       healthy,
@@ -1697,6 +2408,9 @@ export class ThreadMonitor {
       pendingRequests,
       anomalies,
       plan: planSummary,
+      completionGate,
+      structuredDelivery,
+      suggestHandoff: this.failureSignals.length >= 3,
       activitySummary: {
         activeItem: activeItem
           ? {
@@ -1730,6 +2444,9 @@ export class ThreadMonitor {
 
   _buildHint(wakeReason, pendingRequests, healthy = true, learningSummary = null) {
     if (pendingRequests.length > 0) {
+      if (pendingRequests[0].kind === "plan_approval") {
+        return `Codex is FROZEN before editing any file, awaiting blueprint approval (${pendingRequests[0].requestId}). Review steps & filesToModify, then call codex_respond(requestId, decision="accept"|"decline", reply="...").`;
+      }
       return `Codex is PAUSED waiting on ${pendingRequests.length} pending request(s). Call codex_respond(requestId, ...) to approve/decline/reply (or codex_interrupt to cancel the turn), then call codex_watch.`;
     }
     switch (wakeReason) {
@@ -1804,6 +2521,7 @@ export class ThreadMonitor {
       name: this.name,
       cwd: this.cwd,
       model: this.model,
+      effort: this.effort,
       sandbox: this.sandbox,
       mode: this.mode,
       heartbeatSec: this.heartbeatSec,

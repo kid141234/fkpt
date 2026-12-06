@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpStdioServer } from "./mcp-protocol.mjs";
 import { SupervisorService } from "./supervisor-service.mjs";
+import { UiBridgeServer } from "./ui-bridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -77,7 +78,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_session_start",
     description:
-      "Start a new supervised Codex thread (or attach to an existing threadId on the shared daemon). Automatically loads learned failure-harness rules (both prompt guardrails and runtime watchdog blockers). Defaults to quiet balanced mode: plan review, dangerous/out-of-scope approval gating, anomaly & stall watchdog, ask_supervisor tool, and 180s quiet heartbeat.",
+      "Start a new supervised Codex thread (or attach to an existing threadId on the shared daemon). Automatically loads learned failure-harness rules (both prompt guardrails and runtime watchdog blockers). Defaults to quiet balanced mode: plan review, dangerous/out-of-scope approval gating, anomaly & stall watchdog, ask_supervisor tool, and 120s quiet heartbeat.",
     inputSchema: {
       type: "object",
       properties: {
@@ -107,7 +108,7 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["balanced", "strict", "autonomous"],
           description:
-            "Supervision mode. balanced (default): plan review + dangerous/out-of-scope approval gates + anomaly/stall watchdog + 180s quiet heartbeat, ordinary in-scope edits auto-approved. strict: gate all commands and file changes. autonomous: gate only critical risks and ask_supervisor.",
+            "Supervision mode. balanced (default): plan review + dangerous/out-of-scope approval gates + anomaly/stall watchdog + 120s quiet heartbeat, ordinary in-scope edits auto-approved. strict: gate all commands and file changes. autonomous: gate only critical risks and ask_supervisor.",
           default: "balanced",
         },
         approvalPolicy: {
@@ -123,8 +124,8 @@ export const TOOL_DEFINITIONS = [
         },
         heartbeatSec: {
           type: "integer",
-          description: "Quiet heartbeat interval in seconds for codex_watch (default: 180, non-intrusive when healthy).",
-          default: 180,
+          description: "Quiet heartbeat interval in seconds for codex_watch (default: 120, safely under Antigravity's 180s MCP tool timeout).",
+          default: 120,
         },
         stallSec: {
           type: "integer",
@@ -171,13 +172,67 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Extra architectural or scope instructions appended to Codex developerInstructions.",
         },
+        worktree: {
+          type: "boolean",
+          description:
+            "If true (new sessions only), create an isolated git worktree under `.codex-supervisor/worktrees/<slug>` on branch `codex/<slug>` so parallel Codex threads never collide.",
+          default: false,
+        },
+        worktreeSlug: {
+          type: "string",
+          description: "Optional custom slug for the isolated git worktree branch.",
+        },
+        baseRef: {
+          type: "string",
+          description: "Base git ref for the worktree (default: HEAD).",
+          default: "HEAD",
+        },
+        autoCompact: {
+          type: "boolean",
+          description:
+            "If true, automatically run `thread/compact/start` at turn boundaries when context usage reaches >= 85% (default: false; manual compact always available).",
+          default: false,
+        },
+        requirePlanApproval: {
+          type: "boolean",
+          description:
+            "Opt-in synchronous Phase Gate (new sessions only, default: false): registers the `submit_plan` dynamic tool so Codex freezes at 0 file edits until you approve its blueprint via `codex_respond`.",
+          default: false,
+        },
+        verifyCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional Completion Gate verification commands (e.g. ['npm test']). If Codex finishes without passing all commands AFTER its final file edit, the server silently bounces it back (up to maxVerifyRetries=2) without waking you.",
+        },
+        maxVerifyRetries: {
+          type: "integer",
+          description: "Max silent Completion Gate auto-bounces before waking supervisor (0-3, default: 2).",
+          default: 2,
+        },
+        structuredDelivery: {
+          type: "boolean",
+          description:
+            "If true, automatically enforces the built-in typed delivery JSON outputSchema ({ summary, changedFiles, publicApiChanges, verificationCommandsRun, risks }) on dispatches.",
+          default: false,
+        },
+        initialPrompt: {
+          type: "string",
+          description:
+            "Optional preview of the upcoming task used for contextual Harness rule routing.",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional domain tags to boost relevant Harness rules during compilation.",
+        },
       },
     },
   },
   {
     name: "codex_dispatch",
     description:
-      "Send a task prompt to a supervised Codex thread (non-blocking). Returns immediately with threadId and turnId; call codex_watch next to supervise execution.",
+      "Send a task prompt (optionally with local screenshots via `images` and explicit file references via `mentions`, plus optional JSON `outputSchema`) to a supervised Codex thread. Automatically takes a zero-intrusion pre-turn git tree snapshot for atomic rollback.",
     inputSchema: {
       type: "object",
       required: ["threadId", "prompt"],
@@ -189,6 +244,54 @@ export const TOOL_DEFINITIONS = [
         prompt: {
           type: "string",
           description: "Clear task instructions, constraints, and acceptance criteria for Codex.",
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional local image paths attached as native `localImage` inputs (e.g., UI bug screenshots).",
+        },
+        mentions: {
+          type: "array",
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                required: ["path"],
+                properties: {
+                  name: { type: "string" },
+                  path: { type: "string" },
+                },
+              },
+            ],
+          },
+          description: "Optional key files attached as native `mention` inputs to save Codex search turns.",
+        },
+        outputSchema: {
+          type: "object",
+          description: "Optional custom JSON Schema enforced on Codex's final response for this turn.",
+        },
+        structuredDelivery: {
+          type: "boolean",
+          description:
+            "If true (and no custom outputSchema is passed), enforces the built-in typed delivery schema ({ summary, changedFiles, publicApiChanges, verificationCommandsRun, risks }).",
+          default: false,
+        },
+        verifyCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Completion Gate commands (e.g. ['npm test']) that MUST exit 0 AFTER the final file edit before turn_completed wakes you (auto-bounces up to maxVerifyRetries=2 silently).",
+        },
+        maxVerifyRetries: {
+          type: "integer",
+          description: "Max silent Completion Gate auto-bounces (0-3, default: 2).",
+          default: 2,
+        },
+        snapshot: {
+          type: "boolean",
+          description: "Capture a zero-intrusion pre-turn git tree snapshot for atomic rollback (default: true).",
+          default: true,
         },
         cwd: {
           type: "string",
@@ -213,24 +316,30 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_watch",
     description:
-      "Wait quietly for the next supervision checkpoint on a running Codex thread. Returns immediately on approvals, ask_supervisor, plan_ready, anomalies/stalls, or turn completion; otherwise waits up to waitSeconds (default 180s) before returning a quiet heartbeat digest (does NOT disturb Codex when healthy).",
+      "Wait quietly for the next supervision checkpoint on one thread (`threadId`) OR multiplex across multiple parallel threads (`threadIds: [...]` via Promise.race, returning immediately when ANY thread wakes). Does NOT disturb Codex when healthy.",
     inputSchema: {
       type: "object",
-      required: ["threadId"],
       properties: {
         threadId: {
           type: "string",
-          description: "Supervised Codex thread ID to watch.",
+          description: "Single supervised Codex thread ID to watch.",
+        },
+        threadIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Multiple supervised Codex thread IDs to multiplex-watch concurrently; returns the first woken thread's digest plus brief status of all sibling threads.",
         },
         waitSeconds: {
           type: "integer",
-          description: "Max seconds to wait before returning a quiet heartbeat digest (1-600, default: session heartbeatSec = 180).",
+          description: "Max seconds to wait before returning a quiet heartbeat digest (1-600, default: session heartbeatSec = 120).",
         },
         wakeOn: {
           type: "array",
           items: {
             type: "string",
             enum: [
+              "plan_approval",
               "plan_ready",
               "approval_required",
               "ask_supervisor",
@@ -250,7 +359,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_steer",
     description:
-      "Immediate interrupt-and-redirect course correction (default strategy='interrupt'): immediately kills any in-flight shell command/turn via turn/interrupt and dispatches your terse correction as the next turn on the same thread (preserving history). Pass strategy='queue' ONLY when you explicitly want an expensive in-flight command (e.g., GPU benchmark/build) to finish first before Codex reads your note.",
+      "Immediate interrupt-and-redirect course correction (default strategy='interrupt'): immediately kills any in-flight shell command/turn via turn/interrupt and dispatches your terse correction as the next turn on the same thread (preserving history). Supports optional `images` and `mentions`. Pass strategy='queue' ONLY when you explicitly want an expensive in-flight command to finish first.",
     inputSchema: {
       type: "object",
       required: ["threadId", "message"],
@@ -262,6 +371,16 @@ export const TOOL_DEFINITIONS = [
         message: {
           type: "string",
           description: "Terse 1-3 sentence guidance: (1) why it is wrong, (2) what to do next.",
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional local image paths attached to the steering message.",
+        },
+        mentions: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional file paths attached as native mentions.",
         },
         strategy: {
           type: "string",
@@ -344,7 +463,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_revert",
     description:
-      "Roll back Codex thread conversation history before a bad turn (thread/revert) or fork a clean branch (thread/fork). Note: thread/revert does not revert local disk files.",
+      "Roll back Codex thread conversation history before a bad turn (`thread/revert`) — optionally restoring local workspace files atomically from the pre-turn zero-intrusion git tree snapshot (`restoreFiles: true`) — or fork a clean branch (`fork: true`).",
     inputSchema: {
       type: "object",
       required: ["threadId"],
@@ -357,10 +476,169 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Turn ID to exclude together with all later turns (defaults to latest turn).",
         },
+        restoreFiles: {
+          type: "boolean",
+          description:
+            "If true, atomically restore local workspace files from the pre-turn git snapshot (removing newly created non-ignored files while preserving gitignored & pre-existing files).",
+          default: false,
+        },
         fork: {
           type: "boolean",
           description: "If true, fork the thread into a new supervised thread instead of mutating history in place.",
           default: false,
+        },
+      },
+    },
+  },
+  {
+    name: "codex_handoff",
+    description:
+      "Clean dead-end handoff: atomically rolls back workspace files to the pre-attempt git snapshot (`restoreFiles: true`), closes the polluted Codex thread, spins up a fresh clean thread inheriting scope/worktree/verifyCommands/structuredDelivery, and feeds it ONLY the task prompt plus a terse 1-3 line pitfall guide.",
+    inputSchema: {
+      type: "object",
+      required: ["threadId"],
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Stuck/polluted supervised Codex thread ID to hand off from.",
+        },
+        prompt: {
+          type: "string",
+          description: "Optional refined task prompt for the fresh worker (defaults to the original prompt).",
+        },
+        lessonsLearned: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" } },
+          ],
+          description:
+            "1-3 concise pitfall bullet points to avoid on the clean retry (auto-distilled from failureSignals if omitted).",
+        },
+        restoreFiles: {
+          type: "boolean",
+          description: "Atomically restore workspace files to the pre-attempt git snapshot before starting the clean worker (default: true).",
+          default: true,
+        },
+        recordToHarness: {
+          type: "boolean",
+          description: "Also save `lessonsLearned` into the project Failure Harness (default: false).",
+          default: false,
+        },
+        archiveOld: {
+          type: "boolean",
+          description: "Archive the polluted thread on the daemon after closing (default: false).",
+          default: false,
+        },
+        requirePlanApproval: { type: "boolean" },
+        verifyCommands: { type: "array", items: { type: "string" } },
+        structuredDelivery: { type: "boolean" },
+        name: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "codex_compact",
+    description:
+      "Compact a high-context Codex thread in place via native `thread/compact/start`, optionally re-anchoring active plan, allowedPaths, and top Harness guardrails.",
+    inputSchema: {
+      type: "object",
+      required: ["threadId"],
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Target Codex thread ID to compact.",
+        },
+        reanchor: {
+          type: "boolean",
+          description: "Re-inject active plan, allowedPaths, and top Harness rules after compaction (default: true).",
+          default: true,
+        },
+      },
+    },
+  },
+  {
+    name: "codex_review",
+    description:
+      "Run an independent, unbiased blind code review in a fresh read-only Codex thread using structured JSON `outputSchema` (default: blockingBugs, missingEdgeCases, scopeViolations) or native `review/start`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Optional implementation threadId to link findings to (also infers cwd and allowedPaths).",
+        },
+        cwd: {
+          type: "string",
+          description: "Workspace directory to review (inferred from threadId if omitted).",
+        },
+        target: {
+          type: "string",
+          enum: ["uncommittedChanges", "baseBranch", "commit", "custom"],
+          default: "uncommittedChanges",
+        },
+        baseBranch: {
+          type: "string",
+          description: "Base branch name when target='baseBranch' (default: main).",
+        },
+        commitSha: {
+          type: "string",
+          description: "Commit SHA when target='commit'.",
+        },
+        customInstructions: {
+          type: "string",
+          description: "Extra review focus or full instructions when target='custom'.",
+        },
+        engine: {
+          type: "string",
+          enum: ["structured", "native_review"],
+          description: "'structured' (default): enforces JSON outputSchema. 'native_review': calls native `review/start`.",
+          default: "structured",
+        },
+        waitForResult: {
+          type: "boolean",
+          description: "If true, wait for the blind review to finish and return the parsed JSON report immediately (default: false).",
+          default: false,
+        },
+        waitSeconds: {
+          type: "integer",
+          default: 120,
+        },
+      },
+    },
+  },
+  {
+    name: "codex_worktree",
+    description:
+      "Inspect branch diff, merge back into the main repository, or remove an isolated git worktree created via `codex_session_start(worktree: true)`.",
+    inputSchema: {
+      type: "object",
+      required: ["threadId", "action"],
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Supervised threadId running inside an isolated worktree.",
+        },
+        action: {
+          type: "string",
+          enum: ["diff", "merge", "remove"],
+          description: "'diff': inspect branch diff/status; 'merge': commit dirty changes (optional) and merge into main worktree; 'remove': remove worktree and branch.",
+        },
+        commitMessage: {
+          type: "string",
+        },
+        autoCommitDirty: {
+          type: "boolean",
+          default: true,
+        },
+        cleanup: {
+          type: "boolean",
+          default: true,
+        },
+        force: {
+          type: "boolean",
+          default: false,
+          description:
+            "Force-discard uncommitted changes on remove and force-delete unmerged branch (-D). Defaults to false (safe removal).",
         },
       },
     },
@@ -414,13 +692,18 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           default: false,
         },
+        removeWorktree: {
+          type: "boolean",
+          description: "If true and this thread owns an isolated worktree, remove the worktree and branch.",
+          default: false,
+        },
       },
     },
   },
   {
     name: "codex_harness_record",
     description:
-      "Persist a distilled failure lesson into the self-learning Codex harness (project `.codex-supervisor/harness.json` or global store). Automatically deduplicates similar rules, increments occurrence counts, injects into future Codex developerInstructions, and hot-enforces optional executable watchdog guards immediately.",
+      "Persist a distilled failure lesson into the self-learning Codex harness (project `.codex-supervisor/harness.json` or global store). Automatically deduplicates similar rules, increments occurrence counts, injects into future Codex developerInstructions, hot-enforces optional executable watchdog guards (`blockCommandRegex`, `forbidPaths`, `forbidDiffRegex`), and best-effort live-injects into matching running sessions via `thread/inject_items`.",
     inputSchema: {
       type: "object",
       required: ["rule"],
@@ -474,12 +757,25 @@ export const TOOL_DEFINITIONS = [
               items: { type: "string" },
               description: "Relative path prefixes or filenames Watchdog should gate/flag if Codex attempts to modify them.",
             },
+            forbidDiffRegex: {
+              oneOf: [
+                { type: "string" },
+                { type: "array", items: { type: "string" } },
+              ],
+              description:
+                "Regex pattern(s) matched against added lines in live diffs to trigger immediate <5ms Watchdog code_smell auto-brake.",
+            },
           },
+        },
+        injectLive: {
+          type: "boolean",
+          description: "Attempt live injection into matching in-progress sessions via `thread/inject_items` (default: true).",
+          default: true,
         },
         tags: {
           type: "array",
           items: { type: "string" },
-          description: "Optional keyword tags.",
+          description: "Optional keyword tags used for contextual rule routing.",
         },
       },
     },
@@ -487,14 +783,22 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_harness_manage",
     description:
-      "Inspect and manage the self-learning Codex failure harness: extract candidate failure lessons from a session (`candidates`), list active rules (`list`), disable/enable or delete stale rules, or promote a project rule to global (`promote`).",
+      "Inspect and manage the self-learning Codex failure harness: extract `candidates` from a session, `list` active rules with ROI blocked counts, `enable`/`disable`/`delete` stale rules, `promote` project rules to global, or `sync_agents_md` to export high-confidence rules into the repo's AGENTS.md managed block.",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
         action: {
           type: "string",
-          enum: ["list", "candidates", "delete", "enable", "disable", "promote"],
+          enum: [
+            "list",
+            "candidates",
+            "delete",
+            "enable",
+            "disable",
+            "promote",
+            "sync_agents_md",
+          ],
           description: "Operation to perform on the harness store.",
         },
         threadId: {
@@ -519,6 +823,19 @@ export const TOOL_DEFINITIONS = [
           description: "Target lesson ID for delete, enable, disable, or promote.",
         },
         includeDisabled: {
+          type: "boolean",
+          default: false,
+        },
+        minSeverity: {
+          type: "string",
+          enum: ["low", "medium", "high"],
+          default: "medium",
+        },
+        minOccurrences: {
+          type: "integer",
+          default: 1,
+        },
+        includeGlobal: {
           type: "boolean",
           default: false,
         },
@@ -576,6 +893,20 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           default: true,
         },
+        lastDiffHash: {
+          type: "string",
+        },
+        lastSeq: {
+          type: "integer",
+        },
+        forceRefresh: {
+          type: "boolean",
+          default: false,
+        },
+        refreshMeta: {
+          type: "boolean",
+          default: false,
+        },
       },
     },
   },
@@ -583,7 +914,7 @@ export const TOOL_DEFINITIONS = [
     name: "codex_ui_action",
     title: "Codex Live UI Action",
     description:
-      "App-only endpoint allowing the embedded Codex Live panel to create supervised sessions, fork desktop-locked threads, interrupt, steer, attach, respond to approvals/ask_supervisor, or manage harness rules directly.",
+      "App-only endpoint allowing the embedded Codex Live panel to create supervised/worktree sessions, fork desktop-locked threads, rollback code+history, compact context, launch blind reviews, merge/remove worktrees, interrupt, steer, attach, respond to approvals/ask_supervisor, or manage/sync harness rules.",
     _meta: {
       ui: {
         visibility: ["app"],
@@ -602,22 +933,54 @@ export const TOOL_DEFINITIONS = [
             "detach",
             "interrupt",
             "steer",
+            "revert",
+            "handoff",
+            "compact",
+            "review",
+            "review_reject",
+            "worktree_merge",
+            "worktree_remove",
             "respond",
+            "set_model_config",
+            "refresh_quota",
             "harness_toggle",
             "harness_delete",
+            "harness_sync_agents",
           ],
         },
         threadId: { type: "string" },
         turnId: { type: "string" },
+        beforeTurnId: { type: "string" },
+        restoreFiles: { type: "boolean" },
+        requirePlanApproval: { type: "boolean" },
+        verifyCommands: { type: "array", items: { type: "string" } },
+        structuredDelivery: { type: "boolean" },
+        lessonsLearned: { type: "string" },
+        recordToHarness: { type: "boolean" },
+        reanchor: { type: "boolean" },
+        worktree: { type: "boolean" },
+        worktreeSlug: { type: "string" },
+        baseRef: { type: "string" },
+        autoCompact: { type: "boolean" },
+        cleanup: { type: "boolean" },
         name: { type: "string" },
         prompt: { type: "string" },
         message: { type: "string" },
+        images: { type: "array", items: { type: "string" } },
+        mentions: { type: "array", items: { type: "string" } },
+        target: { type: "string" },
+        baseBranch: { type: "string" },
+        commitSha: { type: "string" },
+        customInstructions: { type: "string" },
+        engine: { type: "string" },
+        includeGlobal: { type: "boolean" },
         strategy: { type: "string", enum: ["interrupt", "queue"] },
         sandbox: {
           type: "string",
           enum: ["read-only", "workspace-write", "danger-full-access"],
         },
         model: { type: "string" },
+        effort: { type: "string" },
         allowedPaths: {
           type: "array",
           items: { type: "string" },
@@ -657,6 +1020,14 @@ export async function dispatchToolCall(service, name, args) {
       return service.respond(args);
     case "codex_revert":
       return service.revert(args);
+    case "codex_handoff":
+      return service.handoffSession(args);
+    case "codex_compact":
+      return service.compactSession(args);
+    case "codex_review":
+      return service.reviewSession(args);
+    case "codex_worktree":
+      return service.manageWorktree(args);
     case "codex_inspect":
       return service.inspect(args);
     case "codex_session_close":
@@ -691,6 +1062,7 @@ export async function dispatchToolCall(service, name, args) {
       const actionResult = await service.executeUiAction(args);
       const snapshot = await service.getMonitorSnapshot({
         threadId: actionResult?.threadId || args?.threadId || null,
+        forceRefresh: true,
       });
       return {
         __mcpResult: true,
@@ -708,10 +1080,15 @@ export async function dispatchToolCall(service, name, args) {
 
 export function startMcpServer() {
   const service = new SupervisorService();
+  const uiBridge =
+    process.env.CODEX_SUPERVISOR_DISABLE_UI_BRIDGE === "1"
+      ? null
+      : new UiBridgeServer(service);
+
   const server = new McpStdioServer({
     serverInfo: {
       name: "codex-supervisor",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     tools: TOOL_DEFINITIONS,
     resources: RESOURCE_DEFINITIONS,
@@ -719,7 +1096,14 @@ export function startMcpServer() {
     onReadResource: (uri) => readMonitorResource(uri),
   });
 
+  if (uiBridge) {
+    uiBridge.start().catch(() => {
+      // Non-fatal: MCP stdio server continues working even if loopback port binding fails
+    });
+  }
+
   const cleanup = () => {
+    uiBridge?.close().catch(() => {});
     service.shutdown();
   };
 
@@ -736,7 +1120,7 @@ export function startMcpServer() {
   });
 
   server.start();
-  return { server, service };
+  return { server, service, uiBridge };
 }
 
 // Run when invoked directly as CLI entry point (handles relative paths and symlinks)

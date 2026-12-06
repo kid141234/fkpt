@@ -18,11 +18,167 @@ export function createMonitorUiState() {
     actionBusy: false,
     toast: { text: "", kind: "" },
     replyDrafts: new Map(),
+    diffCommentsByThread: new Map(), // threadId -> [{ id, sectionIndex, file, startRowIdx, endRowIdx, rowCount, startLine, endLine, line, side, code, body }]
+    activeDiffComment: null, // { threadId, sectionIndex, file, startRowIdx, endRowIdx, rowCount, startLine, endLine, line, side, code } | null
+    diffCommentDraft: "",
+    diffDragging: false,
     collapseOverrides: new Map(),
     lastPendingKey: "",
+    lastTabRenderKey: "",
+    cachedDiffThreadId: null,
+    cachedDiffHash: "",
+    cachedDiffText: "",
+    sidebarFilter: "all", // all | running | supervised | desktop
+    sidebarQuery: "",
+    sidebarDrawerOpen: false, // slide-out History drawer on narrow viewports
+    sidebarCollapsedDesktop: false, // optional hide on wide viewports
+    mergeDiffAndCommands: true, // compress Diff + Commands into one unified tab by default
+    workbenchFilter: "all", // all | diff | commands (when merged)
+    moreMenuOpen: false,
     hostCapabilities: {},
     pollTimer: null,
   };
+}
+
+export function acknowledgeDiffComments(state, threadId, sent) {
+  const ids = new Set(sent.map(comment => comment.id));
+  const remaining = (state.diffCommentsByThread.get(threadId) || []).filter(comment => !ids.has(comment.id));
+  if (remaining.length) state.diffCommentsByThread.set(threadId, remaining);
+  else state.diffCommentsByThread.delete(threadId);
+}
+
+/**
+ * Normalize a thread cwd into its project root key so Git Worktree threads
+ * (`<repo>/.codex-supervisor/worktrees/<slug>`) cluster directly under `<repo>`.
+ */
+export function normalizeProjectGroupKey(cwd) {
+  if (!cwd) return "__other__";
+  let norm = String(cwd).replaceAll("\\", "/").replace(/\/+$/, "");
+  const wtIdx = norm.indexOf("/.codex-supervisor/worktrees/");
+  if (wtIdx > 0) {
+    norm = norm.slice(0, wtIdx);
+  }
+  return norm || "__other__";
+}
+
+function projectDisplayLabel(groupKey, allKeys) {
+  if (!groupKey || groupKey === "__other__") return "未归类会话";
+  const parts = groupKey.split("/").filter(Boolean);
+  const base = parts[parts.length - 1] || groupKey;
+  const collides = allKeys.some(
+    (k) =>
+      k !== groupKey &&
+      k !== "__other__" &&
+      k.split("/").filter(Boolean).pop() === base,
+  );
+  if (collides && parts.length >= 2) {
+    return parts.slice(-2).join("/");
+  }
+  return base;
+}
+
+/**
+ * Filter & cluster threads by normalized project workspace.
+ * Worktrees roll up into their parent repository, and forked threads link under
+ * their parent when in the same project cluster.
+ */
+export function clusterThreadsByProject(
+  threads = [],
+  { filter = "all", query = "" } = {},
+) {
+  const q = String(query || "").trim().toLowerCase();
+  const isRunning = (s) => s === "inProgress" || s === "active";
+
+  const filtered = (threads || []).filter((t) => {
+    if (!t?.id) return false;
+    if (filter === "running" && !isRunning(t.status) && !(t.pendingCount > 0)) {
+      return false;
+    }
+    if (filter === "supervised" && !t.supervised) {
+      return false;
+    }
+    if (filter === "desktop" && !t.desktopOwned && !t.writerLocked) {
+      return false;
+    }
+    if (q) {
+      const hay = `${t.name || ""} ${t.preview || ""} ${t.cwd || ""} ${t.id}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const groupsMap = new Map();
+  for (const t of filtered) {
+    const key = normalizeProjectGroupKey(t.repoRoot || t.cwd);
+    let grp = groupsMap.get(key);
+    if (!grp) {
+      grp = {
+        key,
+        fullPath: key === "__other__" ? "" : key,
+        runningCount: 0,
+        pendingCount: 0,
+        supervisedCount: 0,
+        latestUpdatedAt: 0,
+        threads: [],
+      };
+      groupsMap.set(key, grp);
+    }
+    if (isRunning(t.status)) grp.runningCount += 1;
+    grp.pendingCount += t.pendingCount || 0;
+    if (t.supervised) grp.supervisedCount += 1;
+    grp.latestUpdatedAt = Math.max(grp.latestUpdatedAt, t.updatedAt || 0);
+    grp.threads.push(t);
+  }
+
+  const allKeys = [...groupsMap.keys()];
+  const groups = [...groupsMap.values()].map((grp) => {
+    // Reorder within group so fork children appear neatly beneath their parent if present
+    const idSet = new Set(grp.threads.map((t) => t.id));
+    const childrenByParent = new Map();
+    const roots = [];
+    for (const t of grp.threads) {
+      if (t.forkedFromId && idSet.has(t.forkedFromId) && t.forkedFromId !== t.id) {
+        const list = childrenByParent.get(t.forkedFromId) || [];
+        list.push(t);
+        childrenByParent.set(t.forkedFromId, list);
+      } else {
+        roots.push(t);
+      }
+    }
+    const ordered = [];
+    const visited = new Set();
+    const visit = (t, isForkChild) => {
+      if (visited.has(t.id)) return;
+      visited.add(t.id);
+      ordered.push({ ...t, _isForkChild: isForkChild });
+      for (const child of childrenByParent.get(t.id) || []) {
+        visit(child, true);
+      }
+    };
+    for (const r of roots) visit(r, false);
+    for (const t of grp.threads) visit(t, false);
+
+    return {
+      ...grp,
+      label: projectDisplayLabel(grp.key, allKeys),
+      threads: ordered,
+    };
+  });
+
+  groups.sort((a, b) => {
+    if ((b.pendingCount > 0) !== (a.pendingCount > 0)) {
+      return b.pendingCount - a.pendingCount;
+    }
+    if ((b.runningCount > 0) !== (a.runningCount > 0)) {
+      return b.runningCount - a.runningCount;
+    }
+    if ((b.supervisedCount > 0) !== (a.supervisedCount > 0)) {
+      return b.supervisedCount - a.supervisedCount;
+    }
+    return b.latestUpdatedAt - a.latestUpdatedAt;
+  });
+
+  return groups;
 }
 
 export function isSectionExpanded(state, key, defaultOpen = false) {
@@ -50,6 +206,7 @@ export function beginThreadSwitch(state, nextThreadId) {
   state.selectionEpoch += 1;
   state.selectedThreadId = nextThreadId;
   state.switching = true;
+  state.diffDragging = false;
   state.lastPendingKey = "";
   return true;
 }
@@ -74,6 +231,11 @@ export function acceptSnapshot(
 
   const snapThreadId = snapshot.selected?.threadId || snapshot.selectedThreadId || null;
 
+  if (state.snapshotEpoch === state.selectionEpoch && state.snapshot?.selected?.threadId === snapThreadId &&
+      snapshot.selected?.seq < state.snapshot?.selected?.seq) {
+    return { accepted: false, reason: "stale_seq" };
+  }
+
   // 2. If we asked for a specific threadId, require the response to match it
   //    (unless that thread no longer exists in the daemon thread list).
   if (requestedThreadId && snapThreadId && snapThreadId !== requestedThreadId) {
@@ -97,6 +259,34 @@ export function acceptSnapshot(
     state.selectedThreadId = snapThreadId;
   }
 
+  // P1-12: Rehydrate cached diff text safely — NEVER overwrite cache when server
+  // omitted diff (`diff === null`, e.g. includeDiff: false on Commands/Harness tab),
+  // and verify BOTH threadId and diffHash match before reusing cached text!
+  if (snapshot.selected) {
+    const incomingHash = snapshot.selected.diffHash || "";
+    const cacheMatches =
+      state.cachedDiffThreadId === snapThreadId &&
+      Boolean(incomingHash) &&
+      state.cachedDiffHash === incomingHash;
+
+    if (snapshot.selected.diff === null || snapshot.selected.diffUnchanged) {
+      if (cacheMatches) {
+        snapshot.selected.diff = state.cachedDiffText;
+      } else if (snapshot.selected.diff === null) {
+        snapshot.selected.diff = "";
+      }
+    } else if (typeof snapshot.selected.diff === "string") {
+      state.cachedDiffThreadId = snapThreadId;
+      state.cachedDiffHash = incomingHash;
+      state.cachedDiffText = snapshot.selected.diff;
+    }
+  } else {
+    state.cachedDiffThreadId = null;
+    state.cachedDiffHash = "";
+    state.cachedDiffText = "";
+  }
+
+  state.snapshotEpoch = state.selectionEpoch;
   state.snapshot = snapshot;
   state.displayedThreadId = snapThreadId;
   state.displayedTurnId = snapshot.selected?.turnId || null;
