@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "mcp_config.json"), "utf8"));
 
 function startMcpChild() {
-  const config = manifest.mcpServers["codex-supervisor"];
+  const config = manifest.mcpServers.cli;
   assert.equal(config.command, "node");
   const child = spawn(config.command, config.args.map(arg => arg.replaceAll("${PLUGIN_ROOT}", root)), {
     env: { ...process.env, ...config.env, PLUGIN_ROOT: root, CODEX_SUPERVISOR_DISABLE_UI_BRIDGE: "1" },
@@ -89,6 +89,9 @@ describe("MCP stdio server protocol", () => {
       const list = await mcp.rpc("tools/list");
       const toolsByName = new Map(list.result.tools.map((t) => [t.name, t]));
       assert.equal(toolsByName.size, 19);
+      for (const name of toolsByName.keys()) {
+        assert.ok(`mcp_codex-supervisor_cli_${name}`.length <= 64, `Antigravity tool name too long: ${name}`);
+      }
       for (const expected of [
         "codex_status",
         "codex_session_start",

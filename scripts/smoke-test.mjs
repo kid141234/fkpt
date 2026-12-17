@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 // a model turn, modifying a project, or reading the contents of user threads.
 const root = fileURLToPath(new URL("../", import.meta.url));
 const config = JSON.parse(fs.readFileSync(path.join(root, "mcp_config.json"), "utf8"));
-const server = config.mcpServers["codex-supervisor"];
+const server = config.mcpServers.cli;
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-supervisor 测试 "));
 const child = spawn(server.command, server.args.map(arg => arg.replaceAll("${PLUGIN_ROOT}", root)), {
   windowsHide: true,

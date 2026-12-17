@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex-supervisor": {
+    "cli": {
       "command": "node",
       "args": ["${PLUGIN_ROOT}/server/index.mjs"],
       "env": {

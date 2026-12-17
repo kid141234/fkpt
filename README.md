@@ -26,6 +26,8 @@ node .\scripts\install-global.mjs
 
 **连接方式**　Windows 默认由插件启动独立的 `codex app-server --listen stdio://`。实时控制请使用 Antigravity 的 Codex Live。历史会话可能来自同一个 Codex 数据目录，但无法保证与 Codex Desktop 或 `codex agents` 共享实时状态。请等正在执行的任务结束后再重启插件。
 
+**从旧版迁移**　插件名仍为 `codex-supervisor`，工具名不变。为符合 Antigravity 的工具全名长度限制，`mcp_config.json` 中的服务键已缩短为 `cli`。如果手动设置过启动参数或环境变量，请迁移到 `mcpServers.cli`。使用默认配置时无需修改。
+
 **更新与卸载**　在原仓库目录运行 `git pull --ff-only` 后重启 Antigravity 即可更新。卸载请运行 `node .\scripts\install-global.mjs --uninstall`，它只解除指向当前仓库的联接，保留源码和用户数据。也可直接把含 `plugin.json` 的完整文件夹放入 [Antigravity 插件目录](https://antigravity.google/docs/customization-discovery/)，这种方式无需再运行安装脚本。
 
 ### 常见问题
