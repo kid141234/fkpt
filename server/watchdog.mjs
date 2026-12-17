@@ -18,22 +18,29 @@ const SENSITIVE_FILE_PATTERNS = [
   /(^|\/)(secrets?|credentials?)\.(json|ya?ml|toml|txt|env)$/i,
 ];
 
-const HIGH_RISK_COMMAND_PATTERNS = [
+const WINDOWS_COMMAND_PATTERNS = [
   { reason: "windows_delete", re: /(?:^|[\s"';&|])(?:remove-item|clear-content|ri|del|erase|rd|rmdir)(?:\.exe)?\s|\brm\s+-(?:recurse|force)\b/i },
-  { reason: "windows_system_change", re: /\b(?:format-volume|clear-disk|initialize-disk|diskpart|bcdedit|takeown|icacls|set-executionpolicy|stop-service|remove-service|stop-process|taskkill|shutdown|restart-computer|stop-computer)\b|\breg(?:\.exe)?\s+(?:add|delete|import|restore)\b|\b(?:set|new|remove)-itemproperty\b|\bformat(?:\.com)?\s+[a-z]:/i },
+  { reason: "windows_system_change", re: /\b(?:format-volume|clear-disk|initialize-disk|diskpart|bcdedit|takeown|icacls|set-executionpolicy|stop-service|remove-service|stop-process|taskkill|restart-computer|stop-computer)\b|\breg(?:\.exe)?\s+(?:add|delete|import|restore)\b|\b(?:set|new|remove)-itemproperty\b|\bformat(?:\.com)?\s+[a-z]:/i },
   { reason: "windows_elevation_or_eval", re: /\b(?:invoke-expression|iex|runas)(?:\.exe)?\s|\bstart-process\b.*-verb\s+['"]?runas\b|\b(?:pwsh|powershell)(?:\.exe)?\b[^|;&\r\n]*\s-(?:e|en|enc|encodedcommand)\s/i },
   { reason: "windows_sensitive_path", re: /(?:^|[\s"'\\/])\.(?:ssh|aws|azure|codex|gemini|gnupg)[\\/]|[\\/]windows[\\/]system32[\\/]config[\\/]/i },
+];
+
+const HIGH_RISK_COMMAND_PATTERNS = [
   { reason: "recursive_delete", re: /\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF]|\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR]|\brm\s+-rf\b|\brm\s+-r\s+\// },
   { reason: "disk_or_filesystem_op", re: /\b(mkfs|dd\s+if=|shred|diskutil\s+erase)\b/ },
   { reason: "privilege_escalation", re: /\b(sudo|su\s+-|doas|chown|chmod\s+777)\b/ },
-  { reason: "git_remote_or_destructive", re: /\bgit(?:\.exe)?\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f|branch\s+-D\b|rebase\b|filter-branch\b|checkout\s+--\s+\.)/i },
+  { reason: "git_remote_or_destructive", re: /\bgit(?:\.exe)?\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f|rebase\b|filter-branch\b|checkout\s+--\s+\.)/i },
+  // Git option letters are case-sensitive even on Windows (-d versus -D).
+  { reason: "git_remote_or_destructive", re: /\b[gG][iI][tT](?:\.[eE][xX][eE])?\s+branch\s+-D\b/ },
   { reason: "pipe_to_shell", re: /\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|python|node)\b/ },
   { reason: "package_publish", re: /\b(npm|pnpm|yarn|cargo|gem|poetry)(?:\.cmd|\.exe)?\s+publish\b|\btwine\s+upload\b/i },
   { reason: "infra_or_deploy", re: /\b(kubectl\s+(apply|delete|patch|replace)|terraform\s+(apply|destroy)|docker\s+push|helm\s+(install|upgrade|uninstall))\b/ },
   { reason: "database_destructive", re: /\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i },
-  { reason: "system_service_mutation", re: /\b(launchctl|systemctl|service\s+\S+\s+(stop|restart)|killall|pkill\s+-9)\b/ },
-  { reason: "sensitive_path_access", re: /(\/etc\/|~\/\.ssh|~\/\.aws|~\/\.codex|~\/\.gemini|\.env\b)/ },
+  { reason: "system_service_mutation", re: /\b(launchctl|systemctl|service\s+\S+\s+(stop|restart)|killall|pkill\s+-9|shutdown)\b/i },
+  { reason: "sensitive_path_access", re: /(\/etc\/|~\/\.ssh|~\/\.aws|~\/\.codex|~\/\.gemini|\.env\b|(?:^|[\s"'/])\.(?:ssh|aws|azure|codex|gemini|gnupg)\/)/ },
 ];
+
+const WINDOWS_HIGH_RISK_PATTERNS = [...HIGH_RISK_COMMAND_PATTERNS, ...WINDOWS_COMMAND_PATTERNS];
 
 export function isSensitivePath(filePath) {
   if (!filePath) return false;
@@ -153,7 +160,11 @@ export function classifyCommandRisk({
 
   const boundedCmd = cmdStr.slice(0, 4000);
   if (boundedCmd.length < cmdStr.length) reasons.push("command_too_long_to_classify");
-  for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
+  // On Unix, names like ri and rmdir are not PowerShell aliases. Still
+  // protect explicit PowerShell and cmd invocations on any host.
+  const windowsShell = process.platform === "win32" ||
+    /(?:^|[\s"'\\/;&|])(?:powershell|pwsh|cmd)(?:\.exe)?["']?\s/i.test(boundedCmd);
+  for (const rule of windowsShell ? WINDOWS_HIGH_RISK_PATTERNS : HIGH_RISK_COMMAND_PATTERNS) {
     if (rule.re.test(boundedCmd)) {
       reasons.push(rule.reason);
     }

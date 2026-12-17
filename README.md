@@ -1,6 +1,12 @@
 # Codex Supervisor 0.4.0 · Antigravity 插件
 
-在 Antigravity 中给本机 Codex 下发任务、审阅计划、批准或拒绝操作、查看实时进度，也可以中断任务并改派。此版本基于 [leonardHONG/fkpt](https://github.com/leonardHONG/fkpt)，新增 Windows 11 原生支持，保留 macOS 和 Linux 的连接方式。
+在 Antigravity 中给本机 Codex 下发任务、审阅计划、批准或拒绝操作、查看实时进度，也可以中断任务并改派。Windows 11 默认使用独立的 `stdio` 进程，macOS 和 Linux 优先连接共享守护进程。
+
+## macOS 安装与升级
+
+在仓库目录运行 `./scripts/install-global.sh`，然后重启 Antigravity。从旧版升级时也请运行一次。安装器会在 `.macos-plugin/` 生成启动配置，让从 Dock 打开的 Antigravity 也能找到本地和 Homebrew 安装的 Node。修改仓库根目录的 `mcp_config.json` 后请重新运行安装器。
+
+**从旧版迁移（所有平台）**　插件名和工具短名不变。为符合 Antigravity 的工具全名长度限制，MCP 服务键从 `codex-supervisor` 缩短为 `cli`。自定义启动参数和环境变量请迁移到 `mcpServers.cli`。如果脚本或权限规则引用了完整工具名，请将前缀 `mcp_codex-supervisor_codex-supervisor_` 更新为 `mcp_codex-supervisor_cli_`。
 
 ## Windows 11 快速安装
 
@@ -12,7 +18,7 @@
 node --version
 git --version
 where.exe codex
-git clone https://github.com/kid141234/fkpt.git
+git clone https://github.com/leonardHONG/fkpt.git
 Set-Location .\fkpt
 node .\scripts\smoke-test.mjs
 node .\scripts\install-global.mjs
@@ -25,8 +31,6 @@ node .\scripts\install-global.mjs
 3. 输入 `/codex-live` 打开实时侧栏。新建会话时请核对工作目录，例如 `D:\项目\示例工程`。可按 `Ctrl+Enter` 提交。首次使用建议选择 `read-only`，让 Codex 先查看项目并汇报。
 
 **连接方式**　Windows 默认由插件启动独立的 `codex app-server --listen stdio://`。实时控制请使用 Antigravity 的 Codex Live。历史会话可能来自同一个 Codex 数据目录，但无法保证与 Codex Desktop 或 `codex agents` 共享实时状态。请等正在执行的任务结束后再重启插件。
-
-**从旧版迁移**　插件名仍为 `codex-supervisor`，工具名不变。为符合 Antigravity 的工具全名长度限制，`mcp_config.json` 中的服务键已缩短为 `cli`。如果手动设置过启动参数或环境变量，请迁移到 `mcpServers.cli`。使用默认配置时无需修改。
 
 **更新与卸载**　在原仓库目录运行 `git pull --ff-only` 后重启 Antigravity 即可更新。卸载请运行 `node .\scripts\install-global.mjs --uninstall`，它只解除指向当前仓库的联接，保留源码和用户数据。也可直接把含 `plugin.json` 的完整文件夹放入 [Antigravity 插件目录](https://antigravity.google/docs/customization-discovery/)，这种方式无需再运行安装脚本。
 
@@ -145,6 +149,8 @@ Install Node.js 20+, Git and a signed-in Codex CLI on the host PATH. The prebuil
 node scripts/smoke-test.mjs
 node scripts/install-global.mjs
 ```
+
+On macOS, rerun the installer when upgrading from 0.3 or changing `mcp_config.json`. It links the live sources into `.macos-plugin/` and generates a local MCP launcher that searches the Homebrew and user bin directories. Windows keeps the native Node launcher and directory junction.
 
 To remove only this checkout's link, run `node scripts/install-global.mjs --uninstall`.
 

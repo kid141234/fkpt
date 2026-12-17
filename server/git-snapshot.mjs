@@ -35,10 +35,14 @@ function resolveCanonicalPath(targetPath) {
   return path.join(resolveCanonicalPath(parent), path.basename(resolved));
 }
 
-// Git for Windows reports long paths while TEMP and Codex events may contain
-// 8.3 names (e.g. RUNNER~1). Expand only existing aliases. Don't resolve
-// junctions on behalf of a caller, even if the path contains a short name.
-function expandShortPath(abs) {
+function expandSystemAliases(abs) {
+  // Git reports /private/var and /private/tmp on macOS. Expand only the
+  // system prefix so safeRelative can still reject symlinks in the checkout.
+  if (process.platform === "darwin") {
+    return abs.replace(/^\/(?:var|tmp|etc)(?=\/|$)/, prefix => fs.realpathSync.native(prefix));
+  }
+  // Windows TEMP and Codex events may use 8.3 names (e.g. RUNNER~1).
+  // Expand existing aliases without following junctions.
   if (!windows || !abs.includes("~")) return abs;
   abs = path.normalize(abs);
   const { root } = path.parse(abs);
@@ -64,7 +68,7 @@ function fingerprint(abs, algorithm) {
 }
 
 export function capturePathFingerprint(snapshot, abs) {
-  abs = expandShortPath(abs);
+  abs = expandSystemAliases(abs);
   if (!snapshot?.repoRoot || !safeRelative(snapshot.repoRoot, abs)) return undefined;
   return fingerprint(abs, snapshot.algorithm ?? (snapshot.treeSha.length === 64 ? "sha256" : "sha1"));
 }
@@ -222,7 +226,7 @@ export async function restoreWorkspaceSnapshot(snapshot, {
 
     // Shared-checkout scoped mode: NEVER touch files outside this task's write set
     if (!matchesSnapshotWorktree(snapshot, worktreePath)) {
-      const absolute = p => expandShortPath(path.resolve(snapshot.cwd, p));
+      const absolute = p => expandSystemAliases(path.resolve(snapshot.cwd, p));
       const normalizedTouched = [...new Set(touchedPaths.map(p => gitPath(path.relative(repoRoot, absolute(p)))))];
       const expected = new Map([...expectedContents].map(([p, v]) => [pathKey(absolute(p)), v]));
       if (normalizedTouched.length === 0) {

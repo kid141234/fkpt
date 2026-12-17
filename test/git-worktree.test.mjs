@@ -16,8 +16,8 @@ import {
   removeWorktree,
 } from "../server/worktree.mjs";
 
-function makeTempGitRepo() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sup-git-"));
+function makeTempGitRepo(parent = os.tmpdir()) {
+  const dir = fs.mkdtempSync(path.join(parent, "codex-sup-git-"));
   execFileSync("git", ["init", "-q"], { cwd: dir });
   execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: dir });
@@ -30,6 +30,27 @@ function makeTempGitRepo() {
 }
 
 describe("Atomic Git Snapshot rollback (git-snapshot.mjs)", () => {
+  if (process.platform === "darwin") {
+    it("matches /tmp and /private/tmp without following in-repo symlinks", async t => {
+      const repo = makeTempGitRepo("/tmp");
+      t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+      const snapshot = await captureWorkspaceSnapshot(repo);
+      assert.equal(snapshot.repoRoot, fs.realpathSync.native(repo));
+      const file = path.join(repo, "app.js");
+      fs.writeFileSync(file, "edited");
+      const expected = capturePathFingerprint(snapshot, file);
+      assert.equal(typeof expected, "string");
+      fs.symlinkSync(".", path.join(repo, "alias"));
+      assert.equal(capturePathFingerprint(snapshot, path.join(repo, "alias/app.js")), undefined);
+      const result = await restoreWorkspaceSnapshot(snapshot, {
+        touchedPaths: [file, fs.realpathSync.native(file)],
+        expectedContents: new Map([[file, expected]]),
+      });
+      assert.deepEqual(result.restoredFiles, ["app.js"]);
+      assert.equal(fs.readFileSync(file, "utf8"), "export const v = 1;\n");
+    });
+  }
+
   it("restores nested Unicode paths with core.autocrlf=true and leaves the index and other files alone", async t => {
     const repo = makeTempGitRepo();
     t.after(() => fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3 }));

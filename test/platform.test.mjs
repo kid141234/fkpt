@@ -18,6 +18,7 @@ import { clusterThreadsByProject } from "../ui/src/snapshot-state.mjs";
 import { resolveFilePath, toFileUri } from "../ui/src/paths.mjs";
 
 const win = process.platform === "win32";
+const mac = process.platform === "darwin";
 const root = fileURLToPath(new URL("../", import.meta.url));
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "项目 (A) & B "));
@@ -30,16 +31,52 @@ it("installs and unlinks only its own plugin, without replacing an existing dire
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   const run = (...args) => execFileSync(process.execPath, args, { env, cwd: home, encoding: "utf8", stdio: "pipe" });
   assert.equal(run("-p", "require('os').homedir()").trim(), home);
-  const script = path.join(root, "scripts", "install-global.mjs");
+  // Never write the generated macOS manifest into a developer's installation.
+  const checkout = mac ? path.join(home, "checkout") : root;
+  if (mac) {
+    fs.cpSync(path.join(root, "scripts"), path.join(checkout, "scripts"), { recursive: true });
+    fs.copyFileSync(path.join(root, "mcp_config.json"), path.join(checkout, "mcp_config.json"));
+    for (const name of ["agents", "assets", "hooks.json", "plugin.json", "server", "sidecars", "skills", "ui"]) {
+      fs.symlinkSync(path.join(root, name), path.join(checkout, name));
+    }
+  }
+  const script = path.join(checkout, "scripts", "install-global.mjs");
   const target = path.join(home, ".gemini", "config", "plugins", "codex-supervisor");
   run(script);
   assert.ok(fs.lstatSync(target).isSymbolicLink());
-  assert.equal(fs.realpathSync.native(target), fs.realpathSync.native(root));
-  assert.ok(fs.existsSync(path.join(target, "plugin.json")));
+  assert.equal(fs.realpathSync.native(path.join(target, "plugin.json")), fs.realpathSync.native(path.join(root, "plugin.json")));
+  const config = JSON.parse(fs.readFileSync(path.join(target, "mcp_config.json"), "utf8")).mcpServers.cli;
+  assert.equal(config.command, mac ? "/bin/sh" : "node");
+  if (mac) {
+    const bin = path.join(home, ".local", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.symlinkSync(process.execPath, path.join(bin, "node"));
+    const output = execFileSync(config.command, config.args.map(a => a.replaceAll("${PLUGIN_ROOT}", target)), {
+      env: { ...env, ...config.env, PATH: "/usr/bin:/bin", PLUGIN_ROOT: target, CODEX_SUPERVISOR_DISABLE_UI_BRIDGE: "1" },
+      cwd: home,
+      input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.deepEqual(JSON.parse(output).result, {});
+    // Existing 0.3 installations point directly at the checkout.
+    fs.unlinkSync(target);
+    fs.symlinkSync(checkout, target, "dir");
+    run(script);
+    assert.equal(fs.realpathSync.native(target), fs.realpathSync.native(path.join(checkout, ".macos-plugin")));
+  } else {
+    assert.equal(fs.realpathSync.native(target), fs.realpathSync.native(root));
+  }
   run(script);
   run(script, "--uninstall");
   assert.ok(!fs.existsSync(target));
   assert.ok(fs.existsSync(script));
+  const other = tempDir(t);
+  fs.symlinkSync(other, target, win ? "junction" : "dir");
+  assert.throws(() => run(script), /does not link/);
+  assert.throws(() => run(script, "--uninstall"), /does not link/);
+  assert.equal(fs.realpathSync.native(target), fs.realpathSync.native(other));
+  fs.unlinkSync(target);
   fs.mkdirSync(target);
   fs.writeFileSync(path.join(target, "keep"), "mine");
   assert.throws(() => run(script), /does not link/);
@@ -137,6 +174,16 @@ if (win) {
   });
 }
 
+it("keeps Unix commands distinct from Windows aliases and preserves Git flag case", () => {
+  for (const command of ["ri Array", "rmdir empty-dir", "del /F data"]) {
+    assert.equal(classifyCommandRisk({ command }).highRisk, win, command);
+  }
+  assert.ok(!classifyCommandRisk({ command: "git branch -d merged" }).highRisk);
+  for (const command of ["git branch -D topic", "GIT.EXE branch -D topic", "cat ~/.ssh/config", "shutdown -h now"]) {
+    assert.ok(classifyCommandRisk({ command }).highRisk, command);
+  }
+});
+
 it("recognizes PowerShell and cmd wrappers without approving compound or destructive commands", () => {
   const pwsh = '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoLogo -NoProfile -Command ';
   assert.equal(cleanCommandSummary(pwsh + '"Get-Content C:\\new\\file"'), "Get-Content C:\\new\\file");
@@ -148,9 +195,9 @@ it("recognizes PowerShell and cmd wrappers without approving compound or destruc
   assert.ok(classifyShortPollCommand(pwsh + "Start-Sleep -Seconds 5").isShortPoll);
   for (const command of [
     pwsh + "Remove-Item -LiteralPath .\\out -Recurse -Force",
-    "CMD.EXE /c rd /s /q build", "del /F data", "git.exe reset --hard",
-    "Get-Content $env:USERPROFILE\\.ssh\\config", "Start-Process pwsh -Verb RunAs",
-    "powershell.exe -EncodedCommand abc", "Stop-Process -Id 999", "Set-ExecutionPolicy Bypass",
+    "CMD.EXE /c rd /s /q build", "cmd /c del /F data", "git.exe reset --hard",
+    pwsh + "Get-Content $env:USERPROFILE\\.ssh\\config", pwsh + "Start-Process pwsh -Verb RunAs",
+    "powershell.exe -EncodedCommand abc", pwsh + "Stop-Process -Id 999", pwsh + "Set-ExecutionPolicy Bypass",
   ]) assert.ok(classifyCommandRisk({ command }).highRisk, command);
   assert.ok(!classifyCommandRisk({ command: pwsh + "npm.cmd test" }).highRisk);
 });
