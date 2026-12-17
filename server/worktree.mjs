@@ -63,7 +63,7 @@ export async function createWorktree({
   let repoRoot;
   try {
     const top = await runGit(["rev-parse", "--show-toplevel"], resolved);
-    repoRoot = path.resolve(top.stdout.trimEnd());
+    repoRoot = fs.realpathSync.native(top.stdout.trimEnd());
   } catch {
     throw new Error(
       `Cannot create git worktree: ${resolved} is not inside a git repository.`,
@@ -154,7 +154,7 @@ const mergeLocks = new Map();
 
 export async function mergeWorktree(options) {
   if (!options?.repoRoot || !options.branch) throw new Error("repoRoot and branch are required to merge a worktree");
-  const root = fs.realpathSync(options.repoRoot);
+  const root = fs.realpathSync.native(options.repoRoot);
   while (mergeLocks.has(root)) await mergeLocks.get(root);
   let release;
   mergeLocks.set(root, new Promise(resolve => { release = resolve; }));

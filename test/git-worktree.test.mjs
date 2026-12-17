@@ -45,9 +45,13 @@ describe("Atomic Git Snapshot rollback (git-snapshot.mjs)", () => {
     fs.writeFileSync(file, original);
     const snapshot = await captureWorkspaceSnapshot(dir);
     assert.equal(snapshot.available, true, snapshot.reason);
+    assert.equal(snapshot.cwd, fs.realpathSync.native(dir));
+    assert.equal(snapshot.repoRoot, fs.realpathSync.native(repo));
     assert.equal(snapshot.cwdRel, "源码 文件/Sub");
     fs.writeFileSync(file, "changed\r\n");
     const added = path.join(dir, "new.txt");
+    assert.equal(capturePathFingerprint(snapshot, path.join(dir, "missing~1.txt")), null);
+    assert.equal(capturePathFingerprint(snapshot, added.split(path.sep).join("/")), null);
     fs.writeFileSync(added, "worker");
     const sibling = path.join(dir, "mine.txt");
     fs.writeFileSync(sibling, "mine");

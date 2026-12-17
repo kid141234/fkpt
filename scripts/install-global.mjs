@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = fs.realpathSync(fileURLToPath(new URL("../", import.meta.url)));
+const root = fs.realpathSync.native(fileURLToPath(new URL("../", import.meta.url)));
 const target = path.join(os.homedir(), ".gemini", "config", "plugins", "codex-supervisor");
 
 function install(uninstall) {
@@ -11,7 +11,7 @@ function install(uninstall) {
   if (entry) {
     // Never replace a copied plugin, a broken link, or another checkout.
     if (!entry.isSymbolicLink() || !fs.existsSync(target) ||
-        path.relative(root, fs.realpathSync(target)) !== "") {
+        path.relative(root, fs.realpathSync.native(target)) !== "") {
       throw new Error(`Existing plugin at ${target} does not link to ${root}. Move it aside first.`);
     }
     if (uninstall) {

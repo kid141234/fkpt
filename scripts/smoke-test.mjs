@@ -60,7 +60,7 @@ try {
     requirePlanApproval: true, enableAskSupervisor: true,
   });
   assert.ok(session.threadId && session.askSupervisorEnabled && session.requirePlanApproval);
-  assert.equal(path.relative(fs.realpathSync(temp), fs.realpathSync(session.cwd)), "");
+  assert.equal(path.relative(fs.realpathSync.native(temp), fs.realpathSync.native(session.cwd)), "");
   const result = await call("codex_session_close", { threadId: session.threadId });
   assert.equal(result.detached, true);
   console.log("PASS · Created and detached a temporary read-only session. No model turn sent.");

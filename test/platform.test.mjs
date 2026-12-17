@@ -10,7 +10,7 @@ import { CodexAppServerClient } from "../server/codex-client.mjs";
 import { buildCodexEnv, codexLaunch, defaultTransport } from "../server/codex-launcher.mjs";
 import {
   classifyCommandRisk, classifyFileChangeRisk, classifyShortPollCommand,
-  commandMatchesVerifySpec, isPlanReadOnlyCommand, isPathAllowed,
+  commandMatchesVerifySpec, isPlanReadOnlyCommand, isPathAllowed, resolveSafeRealPath,
 } from "../server/watchdog.mjs";
 import { evaluateStopHookInput } from "../scripts/stop-hook.mjs";
 import { cleanCommandSummary, renderSafeMarkdown, splitUnifiedDiffByFile } from "../ui/src/formatters.mjs";
@@ -34,7 +34,7 @@ it("installs and unlinks only its own plugin, without replacing an existing dire
   const target = path.join(home, ".gemini", "config", "plugins", "codex-supervisor");
   run(script);
   assert.ok(fs.lstatSync(target).isSymbolicLink());
-  assert.equal(fs.realpathSync(target), fs.realpathSync(root));
+  assert.equal(fs.realpathSync.native(target), fs.realpathSync.native(root));
   assert.ok(fs.existsSync(path.join(target, "plugin.json")));
   run(script);
   run(script, "--uninstall");
@@ -124,6 +124,7 @@ if (win) {
 
   it("compares workspace roots, allowed subtrees and harness paths with Windows semantics", t => {
     const dir = tempDir(t);
+    assert.equal(resolveSafeRealPath(path.join(dir, "missing")), path.join(fs.realpathSync.native(dir), "missing"));
     assert.ok(isPathAllowed("src\\Auth\\x.ts", dir, ["SRC/auth"]));
     assert.ok(!isPathAllowed("src\\Auth2\\x.ts", dir, ["src\\auth"]));
     assert.ok(!isPathAllowed("..\\outside", dir));

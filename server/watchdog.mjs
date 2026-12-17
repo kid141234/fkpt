@@ -48,7 +48,7 @@ export function resolveSafeRealPath(targetPath) {
   let cursor = resolved;
   while (true) {
     if (fs.lstatSync(cursor, { throwIfNoEntry: false })) {
-      return path.join(fs.realpathSync(cursor), ...tail.reverse());
+      return path.join(fs.realpathSync.native(cursor), ...tail.reverse());
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) {

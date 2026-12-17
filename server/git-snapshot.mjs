@@ -29,10 +29,28 @@ function splitNullSeparated(str) {
 
 function resolveCanonicalPath(targetPath) {
   const resolved = path.resolve(targetPath);
-  if (fs.existsSync(resolved)) return fs.realpathSync(resolved);
+  if (fs.existsSync(resolved)) return fs.realpathSync.native(resolved);
   const parent = path.dirname(resolved);
   if (parent === resolved) return resolved;
   return path.join(resolveCanonicalPath(parent), path.basename(resolved));
+}
+
+// Git for Windows reports long paths while TEMP and Codex events may contain
+// 8.3 names (e.g. RUNNER~1). Expand only existing aliases. Don't resolve
+// junctions on behalf of a caller, even if the path contains a short name.
+function expandShortPath(abs) {
+  if (!windows || !abs.includes("~")) return abs;
+  abs = path.normalize(abs);
+  const { root } = path.parse(abs);
+  const parts = abs.slice(root.length).split(path.sep);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (!/~\d+(?:\.[^.]+)?$/.test(parts[i])) continue;
+    const prefix = path.join(root, ...parts.slice(0, i + 1));
+    if (!fs.existsSync(prefix)) continue;
+    if (path.relative(fs.realpathSync(prefix), prefix) !== "") return abs;
+    return path.join(fs.realpathSync.native(prefix), ...parts.slice(i + 1));
+  }
+  return abs;
 }
 
 function fingerprint(abs, algorithm) {
@@ -46,6 +64,7 @@ function fingerprint(abs, algorithm) {
 }
 
 export function capturePathFingerprint(snapshot, abs) {
+  abs = expandShortPath(abs);
   if (!snapshot?.repoRoot || !safeRelative(snapshot.repoRoot, abs)) return undefined;
   return fingerprint(abs, snapshot.algorithm ?? (snapshot.treeSha.length === 64 ? "sha256" : "sha1"));
 }
@@ -92,11 +111,11 @@ export async function verifyWorkspaceSnapshot(snapshot) {
 
 export async function identifyWorkspace(cwd) {
   if (!cwd || !fs.existsSync(cwd)) return { available: false, reason: "cwd_not_found" };
-  const resolved = fs.realpathSync(cwd);
+  const resolved = fs.realpathSync.native(cwd);
   try {
     const { stdout } = await runGit(["rev-parse", "--show-object-format", "--absolute-git-dir", "--show-toplevel"], resolved);
     const [algorithm, gitDir, repoRoot] = stdout.trimEnd().split(/\r?\n/);
-    return { cwd: resolved, repoRoot: path.resolve(repoRoot), gitDir: path.resolve(gitDir), algorithm };
+    return { cwd: resolved, repoRoot: fs.realpathSync.native(repoRoot), gitDir: path.resolve(gitDir), algorithm };
   } catch (err) {
     return { available: false, reason: err.message };
   }
@@ -170,7 +189,7 @@ export async function captureWorkspaceSnapshot(cwd, workspace = null) {
  */
 export function matchesSnapshotWorktree(snapshot, worktreePath) {
   return Boolean(snapshot?.repoRoot && worktreePath && fs.existsSync(worktreePath) && fs.existsSync(snapshot.repoRoot) &&
-    path.relative(fs.realpathSync(worktreePath), fs.realpathSync(snapshot.repoRoot)) === "");
+    path.relative(fs.realpathSync.native(worktreePath), fs.realpathSync.native(snapshot.repoRoot)) === "");
 }
 
 export async function restoreWorkspaceSnapshot(snapshot, {
@@ -203,8 +222,9 @@ export async function restoreWorkspaceSnapshot(snapshot, {
 
     // Shared-checkout scoped mode: NEVER touch files outside this task's write set
     if (!matchesSnapshotWorktree(snapshot, worktreePath)) {
-      const normalizedTouched = [...new Set(touchedPaths.map(p => gitPath(path.relative(repoRoot, path.resolve(snapshot.cwd, p)))))];
-      const expected = new Map([...expectedContents].map(([p, v]) => [pathKey(path.resolve(p)), v]));
+      const absolute = p => expandShortPath(path.resolve(snapshot.cwd, p));
+      const normalizedTouched = [...new Set(touchedPaths.map(p => gitPath(path.relative(repoRoot, absolute(p)))))];
+      const expected = new Map([...expectedContents].map(([p, v]) => [pathKey(absolute(p)), v]));
       if (normalizedTouched.length === 0) {
         return {
           restored: false,
