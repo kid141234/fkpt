@@ -1,19 +1,23 @@
-import { execFile } from "node:child_process";
+import { runGit } from "./git.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+const windows = process.platform === "win32";
+const pathKey = p => windows ? p.toLowerCase() : p;
+const gitPath = p => p.split(path.sep).join("/");
 
-async function runGit(args, cwd, envOverrides = {}) {
-  const { stdout, stderr } = await execFileAsync("git", args, {
-    cwd,
-    env: { ...process.env, ...envOverrides },
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  return { stdout, stderr };
+// Git emits slash-separated tree names even on Windows. Validate the native
+// relative path before using it as either a tree key or a filesystem target.
+function safeRelative(root, abs) {
+  const rel = path.relative(root, abs);
+  const parts = rel.split(path.sep);
+  if (!rel || path.isAbsolute(rel) || parts[0] === ".." ||
+      parts.some(p => pathKey(p) === ".git" || (windows && /[:]|[. ]$/.test(p)))) return null;
+  const parent = path.dirname(abs);
+  if (path.relative(resolveCanonicalPath(parent), parent) !== "") return null;
+  return gitPath(rel);
 }
 
 function splitNullSeparated(str) {
@@ -42,10 +46,7 @@ function fingerprint(abs, algorithm) {
 }
 
 export function capturePathFingerprint(snapshot, abs) {
-  if (!snapshot?.repoRoot || !abs.startsWith(snapshot.repoRoot + path.sep) ||
-      resolveCanonicalPath(path.dirname(abs)) !== path.dirname(abs)) return undefined;
-  const rel = path.relative(snapshot.repoRoot, abs);
-  if (rel.split(path.sep).includes(".git")) return undefined;
+  if (!snapshot?.repoRoot || !safeRelative(snapshot.repoRoot, abs)) return undefined;
   return fingerprint(abs, snapshot.algorithm ?? (snapshot.treeSha.length === 64 ? "sha256" : "sha1"));
 }
 
@@ -94,8 +95,8 @@ export async function identifyWorkspace(cwd) {
   const resolved = fs.realpathSync(cwd);
   try {
     const { stdout } = await runGit(["rev-parse", "--show-object-format", "--absolute-git-dir", "--show-toplevel"], resolved);
-    const [algorithm, gitDir, repoRoot] = stdout.trimEnd().split("\n");
-    return { cwd: resolved, repoRoot, gitDir, algorithm };
+    const [algorithm, gitDir, repoRoot] = stdout.trimEnd().split(/\r?\n/);
+    return { cwd: resolved, repoRoot: path.resolve(repoRoot), gitDir: path.resolve(gitDir), algorithm };
   } catch (err) {
     return { available: false, reason: err.message };
   }
@@ -142,7 +143,7 @@ export async function captureWorkspaceSnapshot(cwd, workspace = null) {
       algorithm,
       repoRoot,
       cwd: resolvedCwd,
-      cwdRel: path.relative(repoRoot, resolvedCwd).replaceAll("\\", "/"),
+      cwdRel: gitPath(path.relative(repoRoot, resolvedCwd)),
       headSha,
       treeSha,
       preUntrackedFiles,
@@ -169,7 +170,7 @@ export async function captureWorkspaceSnapshot(cwd, workspace = null) {
  */
 export function matchesSnapshotWorktree(snapshot, worktreePath) {
   return Boolean(snapshot?.repoRoot && worktreePath && fs.existsSync(worktreePath) && fs.existsSync(snapshot.repoRoot) &&
-    fs.realpathSync(worktreePath) === fs.realpathSync(snapshot.repoRoot));
+    path.relative(fs.realpathSync(worktreePath), fs.realpathSync(snapshot.repoRoot)) === "");
 }
 
 export async function restoreWorkspaceSnapshot(snapshot, {
@@ -195,13 +196,15 @@ export async function restoreWorkspaceSnapshot(snapshot, {
     const snapshotFiles = new Map(splitNullSeparated(snapTreeRes.stdout).map(entry => {
       const tab = entry.indexOf("\t");
       const [mode, , sha] = entry.slice(0, tab).split(" ");
-      return [entry.slice(tab + 1), mode + ":" + sha];
+      const name = entry.slice(tab + 1);
+      return [pathKey(name), { name, fingerprint: mode + ":" + sha }];
     }));
     const env = { GIT_INDEX_FILE: tmpIndex };
 
     // Shared-checkout scoped mode: NEVER touch files outside this task's write set
     if (!matchesSnapshotWorktree(snapshot, worktreePath)) {
-      const normalizedTouched = [...new Set(touchedPaths.map(p => path.relative(repoRoot, path.resolve(snapshot.cwd, p))))];
+      const normalizedTouched = [...new Set(touchedPaths.map(p => gitPath(path.relative(repoRoot, path.resolve(snapshot.cwd, p)))))];
+      const expected = new Map([...expectedContents].map(([p, v]) => [pathKey(path.resolve(p)), v]));
       if (normalizedTouched.length === 0) {
         return {
           restored: false,
@@ -221,23 +224,19 @@ export async function restoreWorkspaceSnapshot(snapshot, {
       const conflicts = [];
       for (const relPath of normalizedTouched) {
         const abs = path.resolve(repoRoot, relPath);
-        if (!relPath || relPath === ".." || relPath.startsWith("../") || relPath.split("/").includes(".git") ||
-            resolveCanonicalPath(path.dirname(abs)) !== path.dirname(abs)) {
-          conflicts.push(relPath);
-          continue;
-        }
         const current = capturePathFingerprint(snapshot, abs);
         if (current === undefined) {
           conflicts.push(relPath);
           continue;
         }
-        if (current === (snapshotFiles.get(relPath) ?? null)) continue;
-        if (expectedContents.get(abs) !== current) {
+        const original = snapshotFiles.get(pathKey(relPath));
+        if (current === (original?.fingerprint ?? null)) continue;
+        if (expected.get(pathKey(abs)) !== current) {
           conflicts.push(relPath);
           continue;
         }
-        if (snapshotFiles.has(relPath)) {
-          toCheckout.push(relPath);
+        if (original) {
+          toCheckout.push(original.name);
         } else {
           toRemove.push(relPath);
         }
@@ -251,10 +250,9 @@ export async function restoreWorkspaceSnapshot(snapshot, {
       }
 
       const removedNewFiles = [];
-      const repoPrefix = repoRoot.endsWith(path.sep) ? repoRoot : repoRoot + path.sep;
       for (const relPath of toRemove) {
         const absPath = path.resolve(repoRoot, relPath);
-        if (!absPath.startsWith(repoPrefix)) continue;
+        if (!safeRelative(repoRoot, absPath)) continue;
         if (fs.lstatSync(absPath, { throwIfNoEntry: false })) {
           fs.rmSync(absPath, { force: true });
           removedNewFiles.push(relPath);
@@ -290,17 +288,10 @@ export async function restoreWorkspaceSnapshot(snapshot, {
     await runGit(["checkout-index", "-a", "-f"], repoRoot, env);
 
     const removedNewFiles = [];
-    const repoPrefix = repoRoot.endsWith(path.sep) ? repoRoot : repoRoot + path.sep;
     for (const relPath of currentFiles) {
-      if (snapshotFiles.has(relPath)) continue;
+      if (snapshotFiles.has(pathKey(relPath))) continue;
       const absPath = path.resolve(repoRoot, relPath);
-      if (
-        !absPath.startsWith(repoPrefix) ||
-        relPath === ".git" ||
-        relPath.startsWith(".git/")
-      ) {
-        continue;
-      }
+      if (!safeRelative(repoRoot, absPath)) continue;
       if (fs.lstatSync(absPath, { throwIfNoEntry: false })) {
         fs.rmSync(absPath, { force: true });
         removedNewFiles.push(relPath);
